@@ -28,6 +28,14 @@ pub struct AppConfig {
     /// Virtual webcam output (Linux v4l2loopback). Ignored on non-Linux.
     #[serde(default)]
     pub webcam: WebcamSettings,
+    /// OSC control surface (UDP). Inbound commands drive the avatar; an
+    /// optional outbound stream mirrors avatar state to a dashboard.
+    #[serde(default)]
+    pub osc: OscSettings,
+    /// Head motion (talk-driven bob + idle sway). Each component can be
+    /// disabled/tuned independently; sway is off by default.
+    #[serde(default)]
+    pub motion: MotionSettings,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
@@ -44,7 +52,7 @@ pub enum AudioMode {
 ///
 /// - `Yuyv` (default): the universally-accepted webcam format — every browser,
 ///   Cheese, Zoom, Meet, OBS, and Discord see it. Half the bandwidth of BGR4.
-///   Requires an even `[webcam].output_size`.
+///   Requires an even output width.
 /// - `Bgr4`: v4l2loopback's native 32-bit BGRX. Cheapest to produce from RGBA
 ///   but rejected by some capture stacks (notably Chrome/Firefox), so it is an
 ///   opt-in for setups that need it.
@@ -251,13 +259,23 @@ pub struct WebcamSettings {
     /// `/dev/videoN` path; empty = auto-detect the first v4l2loopback device.
     #[serde(default)]
     pub device: String,
-    /// Edge length (px) of the square output frame. Layers are scaled to this
-    /// at load and the whole pipeline (composite, alpha-over blend, device
-    /// write) runs at this size, so cost scales with pixels — 512² is ~16×
-    /// cheaper than the typical 2048² art and is plenty for a webcam source
-    /// that OBS scales anyway. Must be even when `format == Yuyv`.
+    /// Edge length (px) of a **square** output frame — a shorthand for setting
+    /// both `output_width` and `output_height`. Layers are scaled at load and
+    /// the whole pipeline (composite, alpha-over blend, device write) runs at
+    /// this size, so cost scales with pixels — 512² is ~16× cheaper than the
+    /// typical 2048² art and is plenty for a webcam source that OBS scales
+    /// anyway. Ignored when `output_width`/`output_height` are set.
     #[serde(default = "default_output_size")]
     pub output_size: u32,
+    /// Output frame width in px. `0` = derive from `output_size`. Setting
+    /// `output_width`/`output_height` lets you emit a non-square (e.g. 16:9)
+    /// device frame; the avatar is scaled to *fit* inside it (letterboxed with
+    /// transparency) rather than distorted. Must be even when `format = "yuyv"`.
+    #[serde(default)]
+    pub output_width: u32,
+    /// Output frame height in px. `0` = derive from `output_size`.
+    #[serde(default)]
+    pub output_height: u32,
     /// Hex colour (e.g. `#00ff00`) used to fill transparent areas. Default green
     /// for chroma keying.
     #[serde(default = "default_background")]
@@ -307,6 +325,8 @@ impl Default for WebcamSettings {
             enabled: false,
             device: String::new(),
             output_size: 512,
+            output_width: 0,
+            output_height: 0,
             background: "#00ff00".into(),
             format: WebcamFormat::Yuyv,
             fps: 30,
@@ -316,7 +336,146 @@ impl Default for WebcamSettings {
     }
 }
 
+/// OSC control surface (UDP). An inbound OSC server maps messages onto the
+/// avatar's command channel (the same surface the stdin reader drives); an
+/// optional outbound stream mirrors avatar state to a remote `host:port`
+/// (a Stream Deck display / dashboard).
+///
+/// Defaults to **disabled** and loopback-bound so enabling it never opens a
+/// LAN-facing UDP port by accident (control messages carry no authentication).
+#[derive(Debug, Clone, Deserialize)]
+pub struct OscSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// UDP `host:port` to bind for inbound control messages.
+    #[serde(default = "default_osc_listen")]
+    pub listen_addr: String,
+    /// Optional remote `host:port` to mirror avatar state to. Empty disables
+    /// the outbound stream.
+    #[serde(default)]
+    pub send_addr: String,
+}
+
+fn default_osc_listen() -> String {
+    "127.0.0.1:9000".into()
+}
+
+impl Default for OscSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: default_osc_listen(),
+            send_addr: String::new(),
+        }
+    }
+}
+
+fn default_bob_amplitude() -> f32 {
+    4.0
+}
+fn default_sway_amplitude() -> f32 {
+    3.0
+}
+fn default_sway_period() -> f32 {
+    6.0
+}
+
+/// Head motion: a talk-driven vertical **bob** (tracks the smoothed volume) and
+/// an idle **sway** (a slow sinusoidal drift while the mouth is at rest). Both
+/// translate the whole avatar; there is no rotation. Each component is
+/// independently disable-able/tunable, and the master `enabled` switch turns
+/// everything off.
+///
+/// Bob defaults on (it's what most PNGTubers want for "alive" movement); sway
+/// defaults **off** — many models read better standing still, so opt in.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MotionSettings {
+    /// Master switch for all head motion.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Talk-driven vertical bounce.
+    #[serde(default = "default_true")]
+    pub bob_enabled: bool,
+    /// Peak vertical offset in px at full volume (the avatar rises).
+    #[serde(default = "default_bob_amplitude")]
+    pub bob_amplitude: f32,
+    /// Idle drift (off by default).
+    #[serde(default)]
+    pub sway_enabled: bool,
+    /// Peak horizontal drift in px while idle.
+    #[serde(default = "default_sway_amplitude")]
+    pub sway_amplitude: f32,
+    /// Seconds per full sway cycle.
+    #[serde(default = "default_sway_period")]
+    pub sway_period: f32,
+}
+
+impl Default for MotionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bob_enabled: true,
+            bob_amplitude: default_bob_amplitude(),
+            sway_enabled: false,
+            sway_amplitude: default_sway_amplitude(),
+            sway_period: default_sway_period(),
+        }
+    }
+}
+
+impl MotionSettings {
+    /// True when any motion component is live (drives continuous re-rendering).
+    pub fn active(&self) -> bool {
+        self.enabled && (self.bob_enabled || self.sway_enabled)
+    }
+
+    /// Compute the avatar offset `(dx, dy)` in px for the current volume and
+    /// mouth, given the time since the render loop started.
+    ///
+    /// - **bob**: `dy = -(volume * amplitude)` — the smoothed envelope already
+    ///   carries the attack/release, so the bob inherits it for free.
+    /// - **sway**: a Lissajous-style drift while the mouth is at rest.
+    pub fn offset(
+        &self,
+        volume: f32,
+        mouth: MouthState,
+        t: std::time::Duration,
+    ) -> (i32, i32) {
+        if !self.enabled {
+            return (0, 0);
+        }
+        let mut dx = 0.0f32;
+        let mut dy = 0.0f32;
+        if self.bob_enabled {
+            dy -= volume.clamp(0.0, 1.0) * self.bob_amplitude;
+        }
+        if self.sway_enabled && mouth == MouthState::Closed {
+            let phase =
+                t.as_secs_f32() / self.sway_period * std::f32::consts::TAU;
+            dx = phase.sin() * self.sway_amplitude;
+            dy += (phase * 1.5).cos() * self.sway_amplitude * 0.5;
+        }
+        (dx.round() as i32, dy.round() as i32)
+    }
+}
+
 impl WebcamSettings {
+    /// The effective output frame dimensions: `output_width`/`output_height`
+    /// when set (non-zero), otherwise the square `output_size` for both.
+    pub fn output_dims(&self) -> (u32, u32) {
+        let w = if self.output_width > 0 {
+            self.output_width
+        } else {
+            self.output_size
+        };
+        let h = if self.output_height > 0 {
+            self.output_height
+        } else {
+            self.output_size
+        };
+        (w, h)
+    }
+
     /// Parse `background` (a CSS-style `#rrggbb` hex string) into RGB.
     pub fn background_rgb(&self) -> Result<[u8; 3]> {
         let hex = self.background.trim_start_matches('#');
@@ -384,19 +543,28 @@ impl AppConfig {
             bail!("[audio].buffer_size must be non-zero");
         }
 
-        if !(16..=8192).contains(&self.webcam.output_size) {
+        let (out_w, out_h) = self.webcam.output_dims();
+        for (name, v) in [
+            ("[webcam].output_size", self.webcam.output_size),
+            ("[webcam].output_width", self.webcam.output_width),
+            ("[webcam].output_height", self.webcam.output_height),
+        ] {
+            if !(0..=8192).contains(&v) {
+                bail!("{name} must be in [0, 8192] (got {v})");
+            }
+        }
+        if !(16..=8192).contains(&out_w) || !(16..=8192).contains(&out_h) {
             bail!(
-                "[webcam].output_size must be in [16, 8192] (got {})",
-                self.webcam.output_size
+                "[webcam] effective output dimensions must be in [16, 8192] \
+                 (got {out_w}x{out_h})"
             );
         }
-        if self.webcam.format == WebcamFormat::Yuyv
-            && self.webcam.output_size % 2 != 0
+        if self.webcam.format == WebcamFormat::Yuyv && !out_w.is_multiple_of(2)
         {
             bail!(
-                "[webcam].output_size must be even when [webcam].format = \"yuyv\" \
-                 (got {}; use an even value or format = \"bgr4\")",
-                self.webcam.output_size
+                "[webcam] effective output width must be even when \
+                 [webcam].format = \"yuyv\" (got {out_w}; use an even value or \
+                 format = \"bgr4\")"
             );
         }
         if !(1..=120).contains(&self.webcam.fps) {
@@ -431,6 +599,46 @@ impl AppConfig {
             bail!(
                 "[idle].timeout_secs must be a non-negative finite number (got {})",
                 self.idle.timeout_secs
+            );
+        }
+
+        if self.osc.enabled {
+            self.osc
+                .listen_addr
+                .parse::<std::net::SocketAddr>()
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "[osc].listen_addr must be a host:port (got {:?}): {e}",
+                        self.osc.listen_addr
+                    )
+                })?;
+            if !self.osc.send_addr.is_empty() {
+                self.osc
+                    .send_addr
+                    .parse::<std::net::SocketAddr>()
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "[osc].send_addr must be a host:port (got {:?}): {e}",
+                            self.osc.send_addr
+                        )
+                    })?;
+            }
+        }
+
+        let m = &self.motion;
+        for (name, v) in [
+            ("[motion].bob_amplitude", m.bob_amplitude),
+            ("[motion].sway_amplitude", m.sway_amplitude),
+        ] {
+            if !v.is_finite() || !(0.0..=512.0).contains(&v) {
+                bail!("{name} must be finite and in [0, 512] px (got {v})");
+            }
+        }
+        if !m.sway_period.is_finite() || !(0.1..=60.0).contains(&m.sway_period)
+        {
+            bail!(
+                "[motion].sway_period must be finite and in [0.1, 60] s (got {})",
+                m.sway_period
             );
         }
 
@@ -583,6 +791,34 @@ surprised = 2.5
         assert!(mk("[webcam]\noutput_size = 513\n").is_err());
         // Odd size is fine with BGR4.
         assert!(mk("[webcam]\noutput_size = 513\nformat = \"bgr4\"\n").is_ok());
+        // Non-square: width must be even for YUYV, height may be odd.
+        assert!(
+            mk("[webcam]\noutput_width = 1280\noutput_height = 720\n").is_ok()
+        );
+        assert!(
+            mk("[webcam]\noutput_width = 1281\noutput_height = 720\n").is_err()
+        );
+        assert!(mk(
+            "[webcam]\noutput_width = 1281\noutput_height = 720\nformat = \"bgr4\"\n"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn webcam_output_dims_square_default_and_override() {
+        let cfg = AppConfig::from_toml_str(MINIMAL).unwrap();
+        assert_eq!(cfg.webcam.output_dims(), (512, 512));
+
+        let raw = format!(
+            "{MINIMAL}\n[webcam]\noutput_width = 1280\noutput_height = 720\n"
+        );
+        let cfg = AppConfig::from_toml_str(&raw).unwrap();
+        assert_eq!(cfg.webcam.output_dims(), (1280, 720));
+
+        // Width only overrides the width; height falls back to output_size.
+        let raw = format!("{MINIMAL}\n[webcam]\noutput_width = 1024\n");
+        let cfg = AppConfig::from_toml_str(&raw).unwrap();
+        assert_eq!(cfg.webcam.output_dims(), (1024, 512));
     }
 
     #[test]
@@ -632,5 +868,99 @@ surprised = 2.5
         };
         assert!(mk("[idle]\ntimeout_secs = -1.0\n").is_err());
         assert!(mk("[idle]\ntimeout_secs = 0.0\n").is_ok()); // 0 disables
+    }
+
+    #[test]
+    fn osc_defaults_to_disabled_loopback() {
+        let cfg = AppConfig::from_toml_str(MINIMAL).unwrap();
+        assert!(!cfg.osc.enabled);
+        assert_eq!(cfg.osc.listen_addr, "127.0.0.1:9000");
+        assert!(cfg.osc.send_addr.is_empty());
+    }
+
+    #[test]
+    fn osc_parses_enabled_with_send_addr() {
+        let raw = format!(
+            "{MINIMAL}\n[osc]\nenabled = true\nlisten_addr = \"0.0.0.0:9000\"\nsend_addr = \"127.0.0.1:9001\"\n"
+        );
+        let cfg = AppConfig::from_toml_str(&raw).unwrap();
+        assert!(cfg.osc.enabled);
+        assert_eq!(cfg.osc.listen_addr, "0.0.0.0:9000");
+        assert_eq!(cfg.osc.send_addr, "127.0.0.1:9001");
+    }
+
+    #[test]
+    fn osc_rejects_bad_addresses_when_enabled() {
+        let mk = |toml: &str| {
+            AppConfig::from_toml_str(&format!("{MINIMAL}\n{toml}"))
+        };
+        assert!(mk("[osc]\nenabled = true\nlisten_addr = \"not-an-addr\"\n")
+            .is_err());
+        assert!(mk(
+            "[osc]\nenabled = true\nlisten_addr = \"127.0.0.1:9000\"\nsend_addr = \"bad\"\n"
+        )
+        .is_err());
+        // A bad address is ignored while disabled (never parsed).
+        assert!(mk("[osc]\nlisten_addr = \"not-an-addr\"\n").is_ok());
+    }
+
+    #[test]
+    fn motion_defaults_bob_on_sway_off() {
+        let cfg = AppConfig::from_toml_str(MINIMAL).unwrap();
+        assert!(cfg.motion.enabled);
+        assert!(cfg.motion.bob_enabled);
+        assert!(!cfg.motion.sway_enabled);
+        assert_eq!(cfg.motion.bob_amplitude, 4.0);
+        assert_eq!(cfg.motion.sway_period, 6.0);
+        assert!(cfg.motion.active());
+    }
+
+    #[test]
+    fn motion_offset_bob_and_sway() {
+        let m = MotionSettings::default();
+        let t = std::time::Duration::ZERO;
+        // At full volume the bob raises the avatar by `bob_amplitude` px.
+        let (dx, dy) = m.offset(1.0, MouthState::Open, t);
+        assert_eq!(dx, 0);
+        assert_eq!(dy, -(m.bob_amplitude.round() as i32));
+        // Silence → no bob.
+        assert_eq!(m.offset(0.0, MouthState::Closed, t), (0, 0));
+        // Sway off by default → no drift while idle.
+        assert_eq!(m.offset(0.0, MouthState::Closed, t), (0, 0));
+
+        // With sway on, idle produces a drift (bob stays at rest). At
+        // phase π/2 both sin and cos terms are non-zero.
+        let s = MotionSettings {
+            sway_enabled: true,
+            ..MotionSettings::default()
+        };
+        let tq = std::time::Duration::from_secs_f32(s.sway_period / 4.0);
+        let (dx, dy) = s.offset(0.0, MouthState::Closed, tq);
+        assert_ne!(dx, 0);
+        assert_ne!(dy, 0);
+        // Talking (mouth open) suppresses sway.
+        let (dx, dy) = s.offset(0.0, MouthState::Open, tq);
+        assert_eq!((dx, dy), (0, 0));
+
+        // Master disable kills everything.
+        let off = MotionSettings {
+            enabled: false,
+            ..MotionSettings::default()
+        };
+        assert!(!off.active());
+        assert_eq!(off.offset(1.0, MouthState::Open, t), (0, 0));
+    }
+
+    #[test]
+    fn motion_rejects_bad_ranges() {
+        let mk = |toml: &str| {
+            AppConfig::from_toml_str(&format!("{MINIMAL}\n{toml}"))
+        };
+        assert!(mk("[motion]\nbob_amplitude = -1.0\n").is_err());
+        assert!(mk("[motion]\nsway_amplitude = 1000.0\n").is_err());
+        assert!(mk("[motion]\nsway_period = 0.0\n").is_err());
+        assert!(
+            mk("[motion]\nbob_amplitude = 8.0\nsway_period = 3.0\n").is_ok()
+        );
     }
 }

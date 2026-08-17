@@ -8,6 +8,7 @@ pub mod audio;
 pub mod compositor;
 pub mod config;
 pub mod control;
+pub mod osc;
 pub mod protocol;
 pub mod state;
 #[cfg(target_os = "linux")]
@@ -16,7 +17,7 @@ pub mod webcam;
 use anyhow::Result;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 /// Bring up the headless avatar pipeline for a validated [`config::AppConfig`].
 ///
@@ -51,10 +52,11 @@ pub async fn run(cfg: config::AppConfig) -> Result<()> {
     let mouth_config = cfg.thresholds.to_mouth_config()?;
     let envelope =
         audio::EnvelopeControl::new(cfg.audio.attack_ms, cfg.audio.release_ms);
+    let (out_w, out_h) = cfg.webcam.output_dims();
     let compositor = Arc::new(compositor::Compositor::new(
         catalog.clone(),
         &cfg.engine.asset_root,
-        Some(cfg.webcam.output_size),
+        Some((out_w, out_h)),
     )?);
     let anim_count: usize =
         compositor.anim_config().iter().map(|c| c.instances).sum();
@@ -86,11 +88,18 @@ pub async fn run(cfg: config::AppConfig) -> Result<()> {
         protocol::EyeState::Open,
         &[],
         false,
+        (0, 0),
     );
     let (frame_tx, _) =
         tokio::sync::watch::channel(std::sync::Arc::new(init_frame));
     #[cfg(target_os = "linux")]
     let webcam_rx = frame_tx.subscribe();
+
+    // Shared smoothed-volume atomic: the audio callback writes it and the
+    // render thread reads it to drive head motion (lock-free, no extra hop
+    // through the state task).
+    let volume_atomic =
+        Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
 
     // Producer cadence matches the device's advertised frame rate so renders
     // never outpace what the webcam can sink (and what it advertises via S_PARM).
@@ -101,6 +110,8 @@ pub async fn run(cfg: config::AppConfig) -> Result<()> {
         render_rx,
         frame_tx.clone(),
         render_frame_min,
+        cfg.motion.clone(),
+        volume_atomic.clone(),
     );
 
     let state_handle = state::spawn(
@@ -121,6 +132,26 @@ pub async fn run(cfg: config::AppConfig) -> Result<()> {
     state::spawn_blink_scheduler(cmd_tx.clone(), cfg.blink.clone());
     state::spawn_anim_scheduler(cmd_tx.clone(), compositor.anim_config());
 
+    // --- OSC control surface (UDP) -----------------------------------------
+    // Inbound OSC commands drive the avatar over the same command channel the
+    // stdin reader uses; the optional outbound stream mirrors state back to a
+    // dashboard. Config validation has already checked the addresses.
+    if cfg.osc.enabled {
+        osc::spawn_server(cmd_tx.clone(), catalog.clone(), cfg.osc.clone())
+            .await;
+        if !cfg.osc.send_addr.is_empty() {
+            if let Ok(addr) = cfg.osc.send_addr.parse::<std::net::SocketAddr>()
+            {
+                osc::spawn_client(bcast_tx.subscribe(), addr);
+            } else {
+                warn!(
+                    addr = %cfg.osc.send_addr,
+                    "OSC state mirror disabled (bad send_addr)"
+                );
+            }
+        }
+    }
+
     // --- Virtual webcam sink (Linux v4l2loopback) --------------------------
     #[cfg(target_os = "linux")]
     if cfg.webcam.enabled {
@@ -129,7 +160,7 @@ pub async fn run(cfg: config::AppConfig) -> Result<()> {
                 match webcam::Background::load(
                     &cfg.webcam.background_image,
                     solid,
-                    cfg.webcam.output_size,
+                    (out_w, out_h),
                 ) {
                     Ok(bg) => {
                         if let Err(e) = webcam::spawn_webcam(
@@ -162,22 +193,18 @@ pub async fn run(cfg: config::AppConfig) -> Result<()> {
     }
 
     // --- Audio capture (dedicated OS thread; cpal Stream lives there) -------
-    //let audio_cfg = cfg.audio.clone();
+    // `run_capture_loop` supervises the stream for the life of the process:
+    // it retries start-up failures, restarts on stream errors (e.g. a USB mic
+    // unplug), and re-picks a changed default input device.
     let audio_cmd_tx = cmd_tx.clone();
-    //let audio_env = envelope.clone();
+    let audio_volume = volume_atomic.clone();
     std::thread::spawn(move || {
-        match audio::start(&cfg.audio, envelope, audio_cmd_tx) {
-            Ok(_stream) => {
-                info!("audio capture running");
-                // Hold the stream alive for the lifetime of the process.
-                std::thread::park();
-            }
-            Err(e) => error!(
-                error = %format!("{e:#}"),
-                "audio capture failed; avatar will rest with a closed mouth \
-                 (pipe commands to stdin to drive it manually)"
-            ),
-        }
+        audio::run_capture_loop(
+            cfg.audio,
+            envelope,
+            audio_volume,
+            audio_cmd_tx,
+        );
     });
     // --- Control interface (stdin) -----------------------------------------
     // The seam for hotkeys / scripts: simple text commands on stdin, parsed

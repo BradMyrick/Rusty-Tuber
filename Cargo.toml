@@ -2,7 +2,7 @@
 name = "rusty-tuber"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.88"
 description = "Headless high-performance PNG-Tuber: drive a PNG avatar from your mic into a virtual webcam (v4l2loopback)."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/BradMyrick/Rusty-Tuber"
@@ -12,7 +12,7 @@ name = "rusty-tuber"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std", "net"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 cpal = "0.15"
@@ -20,7 +20,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-rand = "0.8"
+rand = "0.9"
+rosc = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 wide = { version = "0.7", default-features = false }
 
@@ -30,6 +31,7 @@ libc = "0.2"
 
 [dev-dependencies]
 serde_json = "1"
+tempfile = "3"
 
 [profile.release]
 lto = "thin"

@@ -40,19 +40,107 @@ const V4L2_PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
 // streamparm capability flag: "driver supports timeperframe".
 const V4L2_CAP_TIMEPERFRAME: u32 = 0x1000;
 
-// VIDIOC_S_FMT = _IOWR('V', 5, struct v4l2_format). struct v4l2_format is 208
-// bytes on 64-bit Linux (verified against the installed UAPI headers), so this
-// resolves to 0xC0D05605. Built via the _IOC macro so the size encoding is
-// explicit; if a future kernel changes the struct size this must move with it.
-const VIDIOC_S_FMT: libc::c_ulong = ioc(3, b'V', 5, 208);
+// --- v4l2 ABI structs (linux/videodev2.h, stable UAPI) ----------------------
+//
+// The kernel's `v4l2_format` / `v4l2_streamparm` are `type` + a union of many
+// members. We model only the members we touch, reproduce the union's size and
+// alignment explicitly, and assert both struct sizes at compile time so any ABI
+// drift is a build error rather than silent memory corruption. Layouts are
+// verified for 64-bit Linux only: `v4l2_window` holds pointers, which gives the
+// `fmt` union 8-byte alignment (and thus the 208-byte total) on 64-bit but a
+// 4-byte alignment (204-byte total) on 32-bit.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!(
+    "webcam.rs v4l2 struct layouts are verified for 64-bit Linux only"
+);
 
-// VIDIOC_S_PARM = _IOWR('V', 22, struct v4l2_streamparm). struct v4l2_streamparm
-// is 204 bytes on 64-bit Linux (verified against the UAPI headers →
-// 0xC0CC5616). Used to advertise the frame interval (timeperframe = 1/fps) so
-// readers (OBS, ffplay, browsers via ENUM_FRAMEINTERVALS) can lock pacing
-// instead of free-running and accumulating latency. Field offsets verified:
-// type=0, parm.capability=4, timeperframe.numerator=12, .denominator=16.
-const VIDIOC_S_PARM: libc::c_ulong = ioc(3, b'V', 22, 204);
+/// `struct v4l2_pix_format` — all-integer, layout-stable across 32/64-bit.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2PixFormat {
+    width: u32,
+    height: u32,
+    pixelformat: u32,
+    field: u32,
+    bytesperline: u32,
+    sizeimage: u32,
+    colorspace: u32,
+    priv_: u32,
+    flags: u32,
+    ycbcr_enc: u32,
+    hsv_enc: u32,
+    quantization: u32,
+    xfer_func: u32,
+}
+
+/// `struct v4l2_fract` (used for `timeperframe`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2Fract {
+    numerator: u32,
+    denominator: u32,
+}
+
+/// `struct v4l2_outputparm`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2Outputparm {
+    capability: u32,
+    capturemode: u32,
+    timeperframe: V4l2Fract,
+    extendedmode: u32,
+    writebuffers: u32,
+    reserved: [u32; 4],
+}
+
+// `struct v4l2_format { __u32 type; union fmt }`. The union is 200 bytes
+// (`raw_data`) and, on 64-bit, 8-aligned because `v4l2_window` contains
+// pointers, so `fmt` sits at offset 8 and the struct is 208 bytes total.
+#[repr(C, align(8))]
+union V4l2FormatFmt {
+    pix: V4l2PixFormat,
+    raw_data: [u8; 200],
+}
+
+#[repr(C)]
+struct V4l2Format {
+    type_: u32,
+    fmt: V4l2FormatFmt,
+}
+
+// `struct v4l2_streamparm { __u32 type; union parm }`. Its union members are
+// integer-only (4-aligned), so `parm` sits at offset 4 and the struct is 204
+// bytes total.
+#[repr(C)]
+union V4l2StreamparmParm {
+    output: V4l2Outputparm,
+    raw_data: [u8; 200],
+}
+
+#[repr(C)]
+struct V4l2Streamparm {
+    type_: u32,
+    parm: V4l2StreamparmParm,
+}
+
+// Compile-time proof that our models match the kernel ABI on 64-bit Linux.
+const _: () = {
+    assert!(std::mem::size_of::<V4l2Format>() == 208);
+    assert!(std::mem::size_of::<V4l2Streamparm>() == 204);
+    assert!(std::mem::align_of::<V4l2Format>() == 8);
+    assert!(std::mem::align_of::<V4l2Streamparm>() == 4);
+};
+
+// VIDIOC_S_FMT = _IOWR('V', 5, struct v4l2_format) → 0xC0D05605 on 64-bit.
+const VIDIOC_S_FMT: libc::c_ulong =
+    ioc(3, b'V', 5, std::mem::size_of::<V4l2Format>() as u32);
+
+// VIDIOC_S_PARM = _IOWR('V', 22, struct v4l2_streamparm) → 0xC0CC5616. Used to
+// advertise the frame interval (timeperframe = 1/fps) so readers (OBS, ffplay,
+// browsers via ENUM_FRAMEINTERVALS) can lock pacing instead of free-running and
+// accumulating latency.
+const VIDIOC_S_PARM: libc::c_ulong =
+    ioc(3, b'V', 22, std::mem::size_of::<V4l2Streamparm>() as u32);
 
 /// Build a Linux ioctl number (mirrors the _IOC macro).
 const fn ioc(dir: u32, type_: u8, nr: u32, size: u32) -> libc::c_ulong {
@@ -76,11 +164,16 @@ pub enum Background {
 
 impl Background {
     /// Resolve the configured background. An empty `image_path` → the solid
-    /// chroma colour; otherwise load, decode, and Lanczos3-resample the image to
-    /// `size`×`size` (matching the avatar frame). Errors if the image is missing
-    /// or unreadable — the caller treats that as fatal (better than silently
-    /// falling back to chroma and surprising the user).
-    pub fn load(image_path: &str, solid: [u8; 3], size: u32) -> Result<Self> {
+    /// chroma colour; otherwise load, decode, and Lanczos3-resample the image
+    /// to `(width, height)` (matching the avatar frame — the image is stretched
+    /// to fill the whole canvas, so provide an image with the target aspect
+    /// ratio). Errors if the image is missing or unreadable — the caller treats
+    /// that as fatal (better than silently falling back to chroma).
+    pub fn load(
+        image_path: &str,
+        solid: [u8; 3],
+        (width, height): (u32, u32),
+    ) -> Result<Self> {
         if image_path.is_empty() {
             return Ok(Background::Solid(solid));
         }
@@ -94,20 +187,21 @@ impl Background {
             anyhow::bail!("background image {} is empty", path.display());
         }
         let orig = (img.width(), img.height());
-        let scaled = if img.width() == size && img.height() == size {
+        let scaled = if img.width() == width && img.height() == height {
             img
         } else {
             image::imageops::resize(
                 &img,
-                size,
-                size,
+                width,
+                height,
                 image::imageops::FilterType::Lanczos3,
             )
         };
         info!(
             path = %path.display(),
             ?orig,
-            size,
+            width,
+            height,
             "background image loaded (avatar composited over it; no chroma key needed)"
         );
         Ok(Background::Image(scaled.into_raw()))
@@ -175,27 +269,33 @@ fn open_device(
     fps: u32,
 ) -> Result<OwnedFd> {
     let path_str = path.to_str().unwrap_or("/dev/video0").to_owned();
+    // A device path with an interior NUL byte can't be passed to `open(2)`; fail
+    // cleanly rather than panic inside an `unsafe` block.
+    let c_path = std::ffi::CString::new(path_str.as_str())
+        .context("webcam device path contains a NUL byte")?;
     // O_NONBLOCK: a `write()` that can't be sunk right now (device/OBS not
     // ready) returns EAGAIN instead of blocking, so device flow-control shows
     // up as a dropped frame (smooth) rather than accumulating latency (laggy).
-    // The fd is wrapped in OwnedFd.
-    let fd = unsafe {
-        libc::open(
-            std::ffi::CString::new(path_str).unwrap().as_ptr(),
-            libc::O_RDWR | libc::O_NONBLOCK,
-        )
-    };
+    // SAFETY: `c_path` is a valid NUL-terminated C string that outlives this
+    // call; `O_RDWR | O_NONBLOCK` is a valid flag combination for `open(2)`.
+    // The returned fd is a fresh descriptor owned solely by us (the negative
+    // case is handled below).
+    let fd =
+        unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
     if fd < 0 {
         anyhow::bail!(
             "opening webcam device {} (is v4l2loopback loaded? `sudo modprobe v4l2loopback`)",
             path.display()
         );
     }
+    // SAFETY: `fd` is a valid, open, non-negative file descriptor returned by
+    // the `open` call above and not owned by anyone else; `OwnedFd` takes
+    // exclusive ownership and closes it on drop.
     let fd: OwnedFd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
 
-    // Set the output format via VIDIOC_S_FMT. v4l2_format is a type + a union;
-    // we zero a 208-byte buffer and write the v4l2_pix_format fields by offset
-    // to avoid C-struct-layout pitfalls.
+    // Set the output format via VIDIOC_S_FMT. We construct the real
+    // `struct v4l2_format` (layout asserted at compile time) and let the driver
+    // fill/validate the rest.
     let (fourcc, bytesperline, sizeimage) = match format {
         WebcamFormat::Yuyv => {
             // YUYV is 2 bytes/pixel; width must be even (validated in config).
@@ -205,24 +305,39 @@ fn open_device(
             (V4L2_PIX_FMT_BGR32, width * 4, width * height * 4)
         }
     };
-    // v4l2_format = u32 type + 4 bytes padding (union is 8-byte aligned) + the
-    // v4l2_pix_format union. Field offsets verified against the kernel headers.
-    let mut fmt = [0u8; 208];
-    write_u32(&mut fmt, 0, V4L2_BUF_TYPE_VIDEO_OUTPUT); // type
-    write_u32(&mut fmt, 8, width); // pix.width
-    write_u32(&mut fmt, 12, height); // pix.height
-    write_u32(&mut fmt, 16, fourcc); // pix.pixelformat
-    write_u32(&mut fmt, 20, V4L2_FIELD_NONE); // pix.field
-    write_u32(&mut fmt, 24, bytesperline); // pix.bytesperline
-    write_u32(&mut fmt, 28, sizeimage); // pix.sizeimage
-    write_u32(&mut fmt, 32, V4L2_COLORSPACE_SRGB); // pix.colorspace
-                                                   // SAFETY: VIDIOC_S_FMT with a correctly-sized buffer is the standard
-                                                   // driver ioctl contract; the pointer is valid and the size matches.
+    let mut vfmt = V4l2Format {
+        type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
+        fmt: V4l2FormatFmt {
+            raw_data: [0u8; 200],
+        },
+    };
+    // Writing a union field is always safe (only *reading* an inactive field
+    // is unsafe); we construct a fully-valid `V4l2PixFormat` and the kernel
+    // reads it via the ioctl below.
+    vfmt.fmt.pix = V4l2PixFormat {
+        width,
+        height,
+        pixelformat: fourcc,
+        field: V4L2_FIELD_NONE,
+        bytesperline,
+        sizeimage,
+        colorspace: V4L2_COLORSPACE_SRGB,
+        priv_: 0,
+        flags: 0,
+        ycbcr_enc: 0,
+        hsv_enc: 0,
+        quantization: 0,
+        xfer_func: 0,
+    };
+    // SAFETY: VIDIOC_S_FMT expects a pointer to a `struct v4l2_format` whose
+    // size (208 on 64-bit) is asserted at compile time. `vfmt` is a live stack
+    // value valid for this call; the kernel reads type/pix and writes the
+    // negotiated format back, which is the documented ioctl contract.
     let rc = unsafe {
         libc::ioctl(
             fd.as_raw_fd(),
             VIDIOC_S_FMT,
-            fmt.as_mut_ptr() as *mut libc::c_void,
+            &mut vfmt as *mut V4l2Format as *mut libc::c_void,
         )
     };
     if rc < 0 {
@@ -240,18 +355,32 @@ fn open_device(
     // device. We set the OUTPUT side's timeperframe = 1/fps; v4l2loopback
     // mirrors it to the CAPTURE side. Failure is non-fatal (the device still
     // works at the old latency) — we warn so a regression is visible.
-    let mut parm = [0u8; 204];
-    write_u32(&mut parm, 0, V4L2_BUF_TYPE_VIDEO_OUTPUT); // type
-    write_u32(&mut parm, 4, V4L2_CAP_TIMEPERFRAME); // parm.capability
-    write_u32(&mut parm, 12, 1); // timeperframe.numerator (1 frame)
-    write_u32(&mut parm, 16, fps.max(1)); // timeperframe.denominator (per second)
-                                          // SAFETY: VIDIOC_S_PARM with a 204-byte buffer (verified sizeof) is the
-                                          // standard driver ioctl contract.
+    let mut vparm = V4l2Streamparm {
+        type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
+        parm: V4l2StreamparmParm {
+            raw_data: [0u8; 200],
+        },
+    };
+    // Writing a union field is always safe (see the format struct above).
+    vparm.parm.output = V4l2Outputparm {
+        capability: V4L2_CAP_TIMEPERFRAME,
+        capturemode: 0,
+        timeperframe: V4l2Fract {
+            numerator: 1,
+            denominator: fps.max(1),
+        },
+        extendedmode: 0,
+        writebuffers: 0,
+        reserved: [0; 4],
+    };
+    // SAFETY: VIDIOC_S_PARM expects a `struct v4l2_streamparm` (204 bytes,
+    // asserted at compile time); `vparm` is a live stack value valid for this
+    // call.
     let rc = unsafe {
         libc::ioctl(
             fd.as_raw_fd(),
             VIDIOC_S_PARM,
-            parm.as_mut_ptr() as *mut libc::c_void,
+            &mut vparm as *mut V4l2Streamparm as *mut libc::c_void,
         )
     };
     if rc < 0 {
@@ -262,10 +391,6 @@ fn open_device(
     }
 
     Ok(fd)
-}
-
-fn write_u32(buf: &mut [u8], offset: usize, val: u32) {
-    buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
 }
 
 /// Spawn the webcam loop on a dedicated thread.
@@ -362,22 +487,45 @@ pub fn spawn_webcam(
                 // fires for *future* posts, then fall through to write it so the
                 // device has something to serve before the first change/tick.
                 frame_rx.borrow_and_update();
+                // Encode-on-change, write-always: the RGBA→YUYV/BGR4 conversion
+                // (a full-canvas pass) is skipped when the compositor posted no
+                // new frame; the cached bytes are still written every tick so
+                // the steady cadence (and OBS's timestamp-based pacing) is
+                // preserved. The initial frame is encoded once on entry.
+                let mut needs_encode = true;
                 loop {
                     if let Some(iv) = interval.as_mut() {
                         iv.tick().await;
                         // Non-blocking shutdown probe: the frame_tx sender
                         // dropped (run() tearing down) → exit cleanly.
-                        if frame_rx.has_changed().is_err() {
-                            break;
+                        let changed = match frame_rx.has_changed() {
+                            Ok(changed) => changed,
+                            Err(_) => break,
+                        };
+                        if changed || needs_encode {
+                            needs_encode = false;
+                            let frame = frame_rx.borrow_and_update().clone();
+                            match format {
+                                WebcamFormat::Yuyv => {
+                                    rgba_to_yuyv(&frame, &bg, &mut out)
+                                }
+                                WebcamFormat::Bgr4 => {
+                                    rgba_to_bgra(&frame, &bg, &mut out)
+                                }
+                            }
                         }
                     } else if frame_rx.changed().await.is_err() {
                         break; // sender dropped -> shutdown
-                    }
-
-                    let frame = frame_rx.borrow().clone(); // Arc clone — cheap
-                    match format {
-                        WebcamFormat::Yuyv => rgba_to_yuyv(&frame, &bg, &mut out),
-                        WebcamFormat::Bgr4 => rgba_to_bgra(&frame, &bg, &mut out),
+                    } else {
+                        let frame = frame_rx.borrow_and_update().clone();
+                        match format {
+                            WebcamFormat::Yuyv => {
+                                rgba_to_yuyv(&frame, &bg, &mut out)
+                            }
+                            WebcamFormat::Bgr4 => {
+                                rgba_to_bgra(&frame, &bg, &mut out)
+                            }
+                        }
                     }
                     let t0 = Instant::now();
                     // Single non-blocking write of one whole frame. On EAGAIN
@@ -594,7 +742,10 @@ fn rgba_to_yuyv(frame: &Frame, bg: &Background, out: &mut Vec<u8>) {
 fn rgba_to_yuyv_solid(frame: &Frame, bg: [u8; 3], out: &mut Vec<u8>) {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    debug_assert!(w % 2 == 0, "YUYV requires even width (config must enforce)");
+    debug_assert!(
+        w.is_multiple_of(2),
+        "YUYV requires even width (config must enforce)"
+    );
     let size = w * h * 2;
     if out.len() != size {
         out.resize(size, 0);
@@ -645,7 +796,7 @@ fn rgba_to_yuyv_solid(frame: &Frame, bg: [u8; 3], out: &mut Vec<u8>) {
 fn rgba_to_yuyv_image(frame: &Frame, bg: &[u8], out: &mut Vec<u8>) {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    debug_assert!(w % 2 == 0, "YUYV requires even width");
+    debug_assert!(w.is_multiple_of(2), "YUYV requires even width");
     debug_assert!(
         bg.len() >= w * h * 4,
         "bg image must match frame dimensions"
@@ -730,6 +881,24 @@ mod tests {
         // VIDIOC_S_PARM for a 204-byte struct v4l2_streamparm on 64-bit Linux
         // (_IOWR('V', 22, ...)). Verified against the installed UAPI header.
         assert_eq!(VIDIOC_S_PARM, 0xC0CC_5616);
+    }
+
+    #[test]
+    fn v4l2_struct_layout_matches_kernel_abi() {
+        // The field offsets the kernel actually reads/writes, pinned so a
+        // #[repr(C)] modeling mistake fails here rather than corrupting memory
+        // at runtime. Values verified against linux/videodev2.h on 64-bit.
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(V4l2Format, fmt), 8);
+        assert_eq!(offset_of!(V4l2Format, type_), 0);
+        assert_eq!(offset_of!(V4l2PixFormat, width), 0);
+        assert_eq!(offset_of!(V4l2PixFormat, pixelformat), 8);
+        assert_eq!(offset_of!(V4l2PixFormat, colorspace), 24);
+        assert_eq!(offset_of!(V4l2Streamparm, parm), 4);
+        assert_eq!(offset_of!(V4l2Outputparm, capability), 0);
+        assert_eq!(offset_of!(V4l2Outputparm, timeperframe), 8);
+        assert_eq!(offset_of!(V4l2Fract, numerator), 0);
+        assert_eq!(offset_of!(V4l2Fract, denominator), 4);
     }
 
     #[test]
@@ -927,7 +1096,7 @@ mod tests {
 
     #[test]
     fn background_load_empty_path_is_solid() {
-        let bg = Background::load("", [1, 2, 3], 512).unwrap();
+        let bg = Background::load("", [1, 2, 3], (512, 512)).unwrap();
         assert!(matches!(bg, Background::Solid([1, 2, 3])));
     }
 }

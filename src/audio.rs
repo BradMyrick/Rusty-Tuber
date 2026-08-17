@@ -8,6 +8,11 @@
 //! The callback is lock-free: smoothing state lives in an `AtomicU32` storing
 //! the bit pattern of an `f32`, so the realtime audio thread never blocks.
 //!
+//! [`run_capture_loop`] supervises capture end-to-end: it retries on start
+//! failure (with exponential backoff), restarts when the stream errors (e.g. a
+//! USB mic is unplugged), and — in auto input mode — restarts when the default
+//! input device's name changes.
+//!
 //! Device selection:
 //! - `audio.device` non-empty  -> exact device-name match.
 //! - `audio.mode = "input"`    -> system default input (mic).
@@ -25,9 +30,17 @@ use cpal::{
 };
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender as SyncSender};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
+
+/// How often the capture supervisor re-checks the default input device.
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Initial retry delay after a capture failure; doubles up to the cap.
+const BACKOFF_MIN: Duration = Duration::from_millis(500);
+const BACKOFF_MAX: Duration = Duration::from_secs(10);
 
 /// Lock-free envelope tuning shared between the state task (writer) and the
 /// realtime audio callback (reader). Values are stored as `f32` bit patterns in
@@ -185,10 +198,19 @@ fn negotiate_config(
 
 /// Start capturing and analysing audio. The returned `Stream` must be kept
 /// alive for the lifetime of the application (dropping it stops capture).
+///
+/// The smoothed envelope is written to `volume` (an `Arc<AtomicU32>` shared
+/// with the render thread, which reads it to drive head motion) **and** sent to
+/// the state task as [`StateCommand::SetVolume`].
+///
+/// `restart` is signalled when the stream's error callback fires, so the caller
+/// (see [`run_capture_loop`]) can drop the stream and re-establish capture.
 pub fn start(
     audio: &AudioSettings,
     envelope: EnvelopeControl,
+    volume: Arc<AtomicU32>,
     cmd_tx: UnboundedSender<StateCommand>,
+    restart: SyncSender<()>,
 ) -> Result<Stream> {
     let device = pick_device(audio).context("selecting audio device")?;
     let device_name = device.name().unwrap_or_else(|_| "<unknown>".to_string());
@@ -199,13 +221,14 @@ pub fn start(
     let mut fixed_config = base_config.clone();
     fixed_config.buffer_size = cpal::BufferSize::Fixed(preferred);
     fixed_config.sample_rate = SampleRate(audio.sample_rate);
-    // Per-buffer interval for the envelope coefficients (seconds).
-    let buffer_interval = preferred as f32 / audio.sample_rate as f32;
+    // The device-default config (negotiated rate, Default buffer): used when the
+    // configured sample rate isn't supported at all.
+    let default_config = base_config.clone();
 
     let (att_ms, rel_ms) = envelope.get();
     info!(
         device = %device_name,
-        sample_rate = fixed_config.sample_rate.0,
+        sample_rate = audio.sample_rate,
         channels = fixed_config.channels,
         buffer = preferred,
         latency = ?audio.latency,
@@ -213,19 +236,26 @@ pub fn start(
         attack_ms = att_ms,
         release_ms = rel_ms,
         mode = ?audio.mode,
-        "starting audio capture"
+        "starting audio capture (fallback to the device-default rate if the \
+         configured sample rate is unsupported)"
     );
 
-    let smoothed: Arc<AtomicU32> = Arc::new(AtomicU32::new(0.0f32.to_bits()));
-
-    let err_cb = |err| warn!(error = %err, "audio stream error");
+    let smoothed = volume;
 
     let build = |cfg: StreamConfig| {
         let smoothed = smoothed.clone();
         let envelope = envelope.clone();
-        let dt = buffer_interval;
         let cmd_tx = cmd_tx.clone();
+        let restart = restart.clone();
+        // A stream error (device unplugged, ALSA/xrun failure) triggers a
+        // supervisor restart; log it too so a regression is visible.
+        let err_cb = move |err| {
+            warn!(error = %err, "audio stream error; requesting restart");
+            let _ = restart.send(());
+        };
         let fmt = sample_format;
+        let rate = cfg.sample_rate.0;
+        let channels = cfg.channels;
         device.build_input_stream_raw(
             &cfg,
             fmt,
@@ -235,6 +265,12 @@ pub fn start(
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     let raw = compute_rms(data.bytes(), fmt);
                     let prev = f32::from_bits(smoothed.load(Ordering::Relaxed));
+                    // Per-buffer interval (seconds) derived from the *actual*
+                    // callback data and the stream's real rate/channels — stays
+                    // correct even when the Default-buffer fallback or a
+                    // different negotiated sample rate is in use.
+                    let samples = data.len() as f32 / fmt.sample_size() as f32;
+                    let dt = samples / (rate as f32 * channels as f32);
                     // Asymmetric one-pole: fast attack so the mouth opens within
                     // ~1 buffer, slower release for a smooth close.
                     let (att_ms, rel_ms) = envelope.get();
@@ -255,10 +291,104 @@ pub fn start(
         let mut fallback = base_config;
         fallback.sample_rate = SampleRate(audio.sample_rate);
         build(fallback)
+    }).or_else(|e| {
+        debug!(error = %e, "configured sample rate unsupported; retrying at the device-default rate");
+        build(default_config)
     })?;
 
     stream.play().context("starting audio stream")?;
     Ok(stream)
+}
+
+/// Supervise audio capture for the lifetime of the process (never returns).
+///
+/// - Start-up failure (no device yet) → retry with exponential backoff.
+/// - Stream error (device unplugged, xrun) → drop and re-establish capture.
+/// - In auto input mode (`device` empty, `mode = "input"`), polls the default
+///   input device and restarts when its name changes (e.g. a headset becomes
+///   the default). Best-effort: cpal/ALSA can't always surface a physical
+///   device swap behind a PipeWire/Pulse "default" node, so the stream-error
+///   path is the primary recovery mechanism.
+pub fn run_capture_loop(
+    audio: AudioSettings,
+    envelope: EnvelopeControl,
+    volume: Arc<AtomicU32>,
+    cmd_tx: UnboundedSender<StateCommand>,
+) {
+    let mut backoff = BACKOFF_MIN;
+    let mut last_default: Option<String> = None;
+    loop {
+        // Reset the smoothed level so a restart never leaves a stuck-open mouth.
+        volume.store(0.0f32.to_bits(), Ordering::Relaxed);
+        let (restart_tx, restart_rx) = mpsc::channel::<()>();
+        match start(
+            &audio,
+            envelope.clone(),
+            volume.clone(),
+            cmd_tx.clone(),
+            restart_tx,
+        ) {
+            Ok(stream) => {
+                info!("audio capture running");
+                backoff = BACKOFF_MIN;
+                let watch_default =
+                    audio.device.is_empty() && audio.mode == AudioMode::Input;
+                loop {
+                    match restart_rx.recv_timeout(DEFAULT_POLL_INTERVAL) {
+                        Ok(()) => {
+                            info!(
+                                "audio stream interrupted; restarting capture"
+                            );
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if watch_default {
+                                if let Some(name) = default_input_name() {
+                                    // First observation just records the name;
+                                    // a later change triggers a restart.
+                                    if last_default.as_deref()
+                                        != Some(name.as_str())
+                                        && last_default.is_some()
+                                    {
+                                        info!(
+                                            device = %name,
+                                            "default input device changed; \
+                                             restarting capture"
+                                        );
+                                        break;
+                                    }
+                                    last_default = Some(name);
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                drop(stream);
+            }
+            Err(e) => {
+                error!(
+                    error = %format!("{e:#}"),
+                    retry_in_secs = backoff.as_secs_f32(),
+                    "audio capture failed; will retry"
+                );
+                std::thread::sleep(backoff);
+                backoff = next_backoff(backoff);
+            }
+        }
+    }
+}
+
+/// Exponential backoff for capture retries, capped at [`BACKOFF_MAX`].
+fn next_backoff(current: Duration) -> Duration {
+    (current * 2).min(BACKOFF_MAX)
+}
+
+/// The name of the current default input device, if one is available.
+fn default_input_name() -> Option<String> {
+    cpal::default_host()
+        .default_input_device()
+        .and_then(|d| d.name().ok())
 }
 
 /// Compute the RMS loudness of a cpal buffer in roughly `[0.0, 1.0]`, converting
@@ -350,6 +480,26 @@ fn cast_slice<T: Copy>(b: &[u8]) -> &[T] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        assert_eq!(
+            next_backoff(Duration::from_millis(500)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_backoff(Duration::from_secs(4)),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            next_backoff(Duration::from_secs(8)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            next_backoff(Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+    }
 
     #[test]
     fn rms_of_silence_is_zero() {

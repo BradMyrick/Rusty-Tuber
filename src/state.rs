@@ -20,13 +20,14 @@
 use crate::assets::AssetCatalog;
 use crate::audio::EnvelopeControl;
 use crate::compositor::{Compositor, Frame};
-use crate::config::BlinkSettings;
+use crate::config::{BlinkSettings, MotionSettings};
 use crate::protocol::{
     EnvelopeConfig, EyeState, MouthConfig, MouthState, ServerMessage,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -54,11 +55,18 @@ pub struct RenderRequest {
 /// `frame_min` caps the composite rate so the producer cadence stays in
 /// lockstep with the device's advertised frame rate (set from `[webcam].fps`),
 /// avoiding wasted renders faster than the webcam can sink.
+///
+/// When [`MotionSettings::active`] the render loop switches to a fixed `fps`
+/// cadence (head motion moves every frame) and computes the avatar offset from
+/// the shared smoothed-volume atomic (`volume`) plus wall-clock time; otherwise
+/// it renders only on visible state change (zero idle CPU).
 pub fn spawn_renderer(
     compositor: Arc<Compositor>,
     state_rx: watch::Receiver<RenderRequest>,
     frame_tx: watch::Sender<Arc<Frame>>,
     frame_min: Duration,
+    motion: MotionSettings,
+    volume: Arc<AtomicU32>,
 ) {
     std::thread::Builder::new()
         .name("render".into())
@@ -82,22 +90,47 @@ pub fn spawn_renderer(
                 let mut renders: u64 = 0;
                 let mut max_render_us: u128 = 0;
                 let mut since_summary: u64 = 0;
+                let motion_active = motion.active();
+                let epoch = Instant::now();
                 loop {
-                    // Park until the state actually changes; no busy-polling.
-                    if state_rx.changed().await.is_err() {
+                    if motion_active {
+                        // Fixed fps cadence (offsets change every frame); wake
+                        // early on a state change or shutdown, but never render
+                        // faster than the cap.
+                        let slot = ready_at.unwrap_or_else(Instant::now);
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(slot.into()) => {}
+                            res = state_rx.changed() => {
+                                if res.is_err() {
+                                    break; // state task dropped the sender
+                                }
+                            }
+                        }
+                        if Instant::now() < slot {
+                            tokio::time::sleep_until(slot.into()).await;
+                        }
+                    } else if state_rx.changed().await.is_err() {
                         break; // state task dropped the sender -> shutdown
-                    }
-                    if let Some(t) = ready_at {
+                    } else if let Some(t) = ready_at {
                         let now = Instant::now();
                         if now < t {
                             tokio::time::sleep_until(t.into()).await;
                         }
                     }
+
                     let req = state_rx.borrow().clone();
-                    if req.version == last_version {
+                    if !motion_active && req.version == last_version {
                         continue;
                     }
                     last_version = req.version;
+
+                    let offset = if motion_active {
+                        let v = f32::from_bits(volume.load(Ordering::Relaxed));
+                        motion.offset(v, req.mouth, Instant::now() - epoch)
+                    } else {
+                        (0, 0)
+                    };
+
                     let t0 = Instant::now();
                     let frame = compositor.render(
                         req.emotion.as_deref(),
@@ -105,6 +138,7 @@ pub fn spawn_renderer(
                         req.eyes,
                         &req.anim_frames,
                         req.idle,
+                        offset,
                     );
                     let r_us = t0.elapsed().as_micros();
                     let _ = frame_tx.send(Arc::new(frame));
@@ -586,22 +620,50 @@ impl StateMachine {
         eyes: EyeState,
         now: Instant,
     ) {
-        let eyes_frame = self
-            .catalog
-            .eyes_frame(
-                if emotion.is_empty() {
-                    None
-                } else {
-                    Some(emotion)
-                },
-                eyes,
-            )
-            .unwrap_or_default();
-        let mouth_frame = self.catalog.mouth_frame(mouth).unwrap_or_default();
+        // Worm frame index is part of the change check only at rest: while
+        // talking the worms are hidden (empty anim), so their silent
+        // advancement must not trigger identical re-renders ~20×/s.
+        let anim_version = if mouth == MouthState::Closed {
+            self.anim_version
+        } else {
+            self.last_frame_keys.2
+        };
+        // Cheap, allocation-free change check. The resolved frame paths are a
+        // deterministic function of (emotion, eyes, mouth) — the catalog is
+        // immutable at runtime — so this key is exactly equivalent to comparing
+        // the resolved strings, minus the per-call format! allocs.
+        let changed = emotion != self.last_sent_emotion
+            || mouth != self.last_sent_mouth
+            || eyes != self.last_sent_eyes
+            || self.idle_active != self.last_sent_idle
+            || anim_version != self.last_frame_keys.2;
+
+        // Resolve the frame paths only when they're actually needed: on a real
+        // change (for the render-key comparison below) or when subscribers
+        // exist (StateUpdate carries them). The ~172 Hz volume-only path with
+        // no subscribers allocates nothing.
+        let (eyes_frame, mouth_frame) =
+            if changed || self.bcast.receiver_count() > 0 {
+                (
+                    self.catalog
+                        .eyes_frame(
+                            if emotion.is_empty() {
+                                None
+                            } else {
+                                Some(emotion)
+                            },
+                            eyes,
+                        )
+                        .unwrap_or_default(),
+                    self.catalog.mouth_frame(mouth).unwrap_or_default(),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+
         // Only construct + send the (allocation-heavy) StateUpdate when there's
         // at least one subscriber. In headless mode there are none, so this
-        // whole block is skipped — the eyes_frame/mouth_frame above are still
-        // computed because the render-key logic below needs them.
+        // whole block is skipped.
         if self.bcast.receiver_count() > 0 {
             let emotion_overridden = self.emotion_override.is_some();
             let mouth_overridden = self.mouth_override.is_some();
@@ -624,44 +686,35 @@ impl StateMachine {
             // `send` errors only when there are no receivers; that's fine.
             let _ = self.bcast.send(msg);
         }
+
         // Re-composite the avatar only when the visible layers actually
-        // changed (skips volume-only meter drift), then push to sinks. Worm
-        // frame index is part of the key only at rest: while talking the worms
-        // are hidden (empty anim), so their silent advancement must not trigger
-        // identical re-renders ~20×/s. The idle overlay toggle is part of the
-        // key so engaging/disengaging the smile forces a re-composite.
-        let anim_version = if mouth == MouthState::Closed {
-            self.anim_version
-        } else {
-            self.last_frame_keys.2
-        };
-        let key = (
-            eyes_frame.clone(),
-            mouth_frame.clone(),
-            anim_version,
-            self.idle_active,
-        );
-        if key != self.last_frame_keys {
-            self.last_frame_keys = key;
-            self.render_version = self.render_version.wrapping_add(1);
-            // Worms disappear while talking — only show them at rest (closed).
-            let anim = if mouth == MouthState::Closed {
-                self.anim_frames.clone()
-            } else {
-                Vec::new()
-            };
-            let _ = self.render_tx.send(RenderRequest {
-                emotion: if emotion.is_empty() {
-                    None
+        // changed (skips volume-only meter drift), then push to sinks. The
+        // idle overlay toggle is part of the key so engaging/disengaging the
+        // smile forces a re-composite.
+        if changed {
+            let key = (eyes_frame, mouth_frame, anim_version, self.idle_active);
+            if key != self.last_frame_keys {
+                self.last_frame_keys = key;
+                self.render_version = self.render_version.wrapping_add(1);
+                // Worms disappear while talking — only show them at rest (closed).
+                let anim = if mouth == MouthState::Closed {
+                    self.anim_frames.clone()
                 } else {
-                    Some(emotion.to_string())
-                },
-                mouth,
-                eyes,
-                anim_frames: anim,
-                idle: self.idle_active,
-                version: self.render_version,
-            });
+                    Vec::new()
+                };
+                let _ = self.render_tx.send(RenderRequest {
+                    emotion: if emotion.is_empty() {
+                        None
+                    } else {
+                        Some(emotion.to_string())
+                    },
+                    mouth,
+                    eyes,
+                    anim_frames: anim,
+                    idle: self.idle_active,
+                    version: self.render_version,
+                });
+            }
         }
         self.last_sent_emotion = emotion.to_string();
         self.last_sent_mouth = mouth;
@@ -685,9 +738,10 @@ pub fn spawn_blink_scheduler(
         return;
     }
     tokio::spawn(async move {
-        let mut rng = StdRng::from_entropy();
+        let mut rng = StdRng::from_os_rng();
         loop {
-            let interval = rng.gen_range(cfg.min_interval..=cfg.max_interval);
+            let interval =
+                rng.random_range(cfg.min_interval..=cfg.max_interval);
             tokio::time::sleep(Duration::from_secs_f32(interval)).await;
             if cmd_tx.send(StateCommand::BlinkClose).is_err() {
                 return;
@@ -697,7 +751,7 @@ pub fn spawn_blink_scheduler(
                 return;
             }
             // Occasional double-blink: short gap then another close/open.
-            if rng.gen_bool(f64::from(cfg.double_chance)) {
+            if rng.random_bool(f64::from(cfg.double_chance)) {
                 tokio::time::sleep(Duration::from_secs_f32(cfg.duration) * 2)
                     .await;
                 if cmd_tx.send(StateCommand::BlinkClose).is_err() {
@@ -727,10 +781,10 @@ pub fn spawn_anim_scheduler(
             let max = cfg.max_interval;
             let frames = cfg.frames;
             tokio::spawn(async move {
-                let mut rng = StdRng::from_entropy();
+                let mut rng = StdRng::from_os_rng();
                 let mut frame = 0usize;
                 loop {
-                    let interval = rng.gen_range(min..=max);
+                    let interval = rng.random_range(min..=max);
                     tokio::time::sleep(Duration::from_secs_f32(interval)).await;
                     frame = (frame + 1) % frames.max(1);
                     if tx
@@ -758,16 +812,11 @@ mod tests {
     use std::fs;
 
     // Build a real on-disk layered catalog + compositor (the compositor decodes
-    // actual PNGs), so the state task can render frames in tests.
-    fn setup() -> (AssetCatalog, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "rt-state-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    // actual PNGs), so the state task can render frames in tests. The temp dir
+    // is returned so it outlives the compositor (which decodes at construction).
+    fn setup() -> (AssetCatalog, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
         let touch = |rel: &str, rgba: &[u8]| {
             let p = root.join(rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -816,7 +865,7 @@ mod tests {
                 m
             },
         });
-        (cat, root)
+        (cat, dir)
     }
 
     fn mouth_config() -> MouthConfig {
@@ -828,10 +877,11 @@ mod tests {
         broadcast::Receiver<ServerMessage>,
         JoinHandle<()>,
     ) {
-        let (cat, root) = setup();
+        let (cat, dir) = setup();
         let catalog = Arc::new(cat);
-        let compositor =
-            Arc::new(Compositor::new(catalog.clone(), &root, None).unwrap());
+        let compositor = Arc::new(
+            Compositor::new(catalog.clone(), dir.path(), None).unwrap(),
+        );
         let anim_count: usize =
             compositor.anim_config().iter().map(|c| c.instances).sum();
         let mut timers = HashMap::new();
@@ -844,6 +894,7 @@ mod tests {
             EyeState::Open,
             &[],
             false,
+            (0, 0),
         );
         let (frame_tx, _) = watch::channel(Arc::new(init));
         let (render_tx, render_rx) = watch::channel(RenderRequest {
@@ -854,7 +905,17 @@ mod tests {
             idle: false,
             version: 0,
         });
-        spawn_renderer(compositor, render_rx, frame_tx, RENDER_FRAME_MIN);
+        spawn_renderer(
+            compositor,
+            render_rx,
+            frame_tx,
+            RENDER_FRAME_MIN,
+            MotionSettings {
+                enabled: false,
+                ..MotionSettings::default()
+            },
+            Arc::new(AtomicU32::new(0.0f32.to_bits())),
+        );
         let handle = spawn(
             catalog,
             mouth_config(),
@@ -1129,10 +1190,10 @@ mod tests {
         broadcast::Receiver<ServerMessage>,
         JoinHandle<()>,
     ) {
-        let (cat, root) = setup();
+        let (cat, dir) = setup();
         // Idle resting overlay: opaque yellow square.
         {
-            let p = root.join("anim/smile/smile.png");
+            let p = dir.path().join("anim/smile/smile.png");
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             let img: RgbaImage =
                 RgbaImage::from_raw(2, 2, [255u8, 255, 0, 255].repeat(4))
@@ -1140,8 +1201,9 @@ mod tests {
             img.save(&p).unwrap();
         }
         let catalog = Arc::new(cat);
-        let compositor =
-            Arc::new(Compositor::new(catalog.clone(), &root, None).unwrap());
+        let compositor = Arc::new(
+            Compositor::new(catalog.clone(), dir.path(), None).unwrap(),
+        );
         assert!(compositor.has_idle_layer());
         let anim_count: usize =
             compositor.anim_config().iter().map(|c| c.instances).sum();
@@ -1153,6 +1215,7 @@ mod tests {
             EyeState::Open,
             &[],
             false,
+            (0, 0),
         );
         let (frame_tx, _) = watch::channel(Arc::new(init));
         let (render_tx, render_rx) = watch::channel(RenderRequest {
@@ -1163,7 +1226,17 @@ mod tests {
             idle: false,
             version: 0,
         });
-        spawn_renderer(compositor, render_rx, frame_tx, RENDER_FRAME_MIN);
+        spawn_renderer(
+            compositor,
+            render_rx,
+            frame_tx,
+            RENDER_FRAME_MIN,
+            MotionSettings {
+                enabled: false,
+                ..MotionSettings::default()
+            },
+            Arc::new(AtomicU32::new(0.0f32.to_bits())),
+        );
         let handle = spawn(
             catalog,
             mouth_config(),

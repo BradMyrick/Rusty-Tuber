@@ -28,6 +28,12 @@ Zoom, Discord, and browsers all read as a normal camera.
 - **Emotions as eye expressions.** An emotion is an optional eye-expression set
   under `eyes/<emotion>/`; triggering it swaps the eye layer while the mouth
   keeps reacting to the mic. Auto-reverts on a per-emotion timer.
+- **OSC control surface.** Optional UDP OSC server (`[osc]`) maps messages onto
+  the same command channel as stdin, so a Stream Deck / Companion / any OSC
+  client can trigger emotions or force the mouth/eyes; an optional outbound
+  stream mirrors avatar state back to a dashboard.
+- **Head motion.** A talk-driven vertical bob plus an optional idle sway, each
+  independently disable-able/tunable under `[motion]` (sway off by default).
 - **Single self-contained binary.** Only the character PNGs live on disk.
 
 ---
@@ -66,9 +72,10 @@ INFO control interface ready on stdin — type `help` for commands (Ctrl-C to qu
 INFO rusty-tuber running headless; type `help` on stdin for commands, Ctrl-C to quit
 ```
 
-The repo ships two characters under `assets/characters/`: `wbc` (the configured
-default — a white-blood-cell with squirming worms) and `default_macaw` (a simple
-demo). Swap `asset_root` in `config.toml` to switch.
+The repo ships three characters under `assets/characters/`: `fudder` (the
+configured default — a mouth/eyes + idle-smile character), `wbc` (a white-blood-
+cell with squirming worm animations), and `default_macaw` (a simple demo). Swap
+`asset_root` in `config.toml` to switch.
 
 ### Virtual webcam setup (Linux v4l2loopback)
 
@@ -174,6 +181,56 @@ broadcast channel of [`protocol::ServerMessage`](src/protocol.rs) to observe
 avatar state. See [`src/control.rs`](src/control.rs) and
 [`src/lib.rs`](src/lib.rs).
 
+### OSC control (UDP)
+
+When `[osc].enabled = true`, Rusty-Tuber binds a UDP socket and maps incoming
+OSC messages onto the same `StateCommand` channel the stdin reader drives — so
+any OSC client (Stream Deck, Companion, TouchOSC, a custom script) controls the
+avatar directly. Enable it in `config.toml`:
+
+```toml
+[osc]
+enabled = true
+listen_addr = "127.0.0.1:9000"   # loopback (safe). "0.0.0.0:9000" exposes the LAN.
+send_addr = ""                   # optional state mirror, e.g. "127.0.0.1:9001"
+```
+
+**Inbound addresses** (case-insensitive names; ints accepted for mouth/eyes):
+
+| address       | argument              | effect                         |
+|---------------|-----------------------|--------------------------------|
+| `/emotion`    | string name           | trigger an eye-expression set  |
+| `/clear`      | —                     | drop the emotion override      |
+| `/default`    | string name           | change the resting emotion     |
+| `/mouth`      | `0`–`3` or name       | force a mouth level            |
+| `/mouth/auto` | —                     | resume mic-driven mouth        |
+| `/eyes`       | `0`–`1` or name       | force eyes open/closed         |
+| `/eyes/auto`  | —                     | resume blinking                |
+
+`/mouth` and `/eyes` accept either an int (`mouth`: `0`=closed…`3`=open;
+`eyes`: `0`=open, `1`=closed) or the string names used by stdin. Quick test
+with `oscsend` (part of `liblo-tools`) or a one-liner Python/packet:
+
+```bash
+oscsend localhost 9000 /emotion s happy
+oscsend localhost 9000 /mouth i 3     # mouth open
+oscsend localhost 9000 /eyes i 1      # eyes closed
+```
+
+**Outbound state mirror.** Set `send_addr` and every visible state change emits
+a `/state` message with typed args so a dashboard (or a Stream Deck display via
+Companion) can reflect the avatar:
+
+```
+/state <emotion:s> <mouth:s> <eyes:s> <volume:f> <idle_smile:T/F>
+```
+
+OSC is chosen over WebSocket/HTTP for the control surface because it's the
+lowest-latency, lowest-overhead realtime option (single UDP datagram per event)
+and is what the Stream Deck/Companion ecosystem already speaks. If a richer
+dashboard/configuration UI is needed later, a WebSocket frontend can be added
+alongside it over the same `StateCommand`/`ServerMessage` seams.
+
 ---
 
 ## Asset layout (layered)
@@ -250,7 +307,7 @@ sprite on a large canvas costs only its occupied pixels per render. Animation
 overlays are hidden while the mouth is open (talking) and return at rest.
 
 ```
-assets/characters/wbc/        (the configured default)
+assets/characters/wbc/        (the worm-animated example)
 ├── base/body.png
 ├── mouths/{closed,medium,open}.png   (no partial, no eyes — worms carry the motion)
 ├── character.toml
@@ -293,7 +350,7 @@ open = 0.18
 
 [engine]
 default_emotion = ""       # Resting emotion (eye-set). Empty = base/default eyes.
-asset_root = "./assets/characters/wbc"
+asset_root = "./assets/characters/fudder"
 
 [timers]                   # Per-emotion auto-revert (seconds). Empty by default.
 
@@ -313,11 +370,15 @@ timeout_secs = 8           # Seconds of mic silence before the anim/smile/ overl
 [webcam]                   # Virtual webcam (Linux v4l2loopback).
 enabled = true
 device = ""                # "/dev/videoN", or "" to auto-detect.
-output_size = 512          # Square output edge (px). Layers scale to this at load
-                           # and the whole pipeline runs at this size — cost scales
-                           # with pixels, so this is the biggest perf lever. 512 is
-                           # plenty for a webcam source OBS scales anyway. Must be
-                           # even when format = "yuyv".
+output_size = 512          # Square output edge (px) — shorthand for width/height.
+                           # Layers scale to this at load and the whole pipeline
+                           # runs at this size — cost scales with pixels, so this
+                           # is the biggest perf lever. 512 is plenty for a webcam
+                           # source OBS scales anyway.
+output_width = 0           # Optional non-square output (0 = use output_size). Set
+output_height = 0          # both to emit e.g. 16:9; the avatar is scaled to *fit*
+                           # inside (letterboxed with transparency), not distorted.
+                           # Width must be even when format = "yuyv".
 background = "#00ff00"     # #rrggbb chroma fill (webcams carry no alpha).
 format = "yuyv"            # "yuyv" (default; works in OBS, browsers, Cheese, Zoom,
                            # Meet, Discord — half the bandwidth of BGR4) | "bgr4"
@@ -358,6 +419,35 @@ background_image = ""      # Optional background image composited behind the ava
 If `[audio].device` is empty, `mode = "input"` uses the system default mic and
 `mode = "loopback"` uses the first device whose name contains `monitor`.
 
+```toml
+[osc]                      # Optional OSC control surface (UDP). Off by default.
+enabled = false            # true = bind the inbound UDP socket + optional mirror.
+listen_addr = "127.0.0.1:9000"  # UDP host:port to bind for inbound commands.
+                           # Loopback is safe; "0.0.0.0:9000" exposes the LAN
+                           # (control messages carry no authentication).
+send_addr = ""             # Optional "host:port" to mirror /state messages to.
+                           # "" = no outbound stream.
+```
+
+```toml
+[motion]                   # Head motion (translate the whole avatar; no rotation).
+enabled = true             # Master switch for all head motion.
+bob_enabled = true         # Talk-driven vertical bounce.
+bob_amplitude = 4          # Peak px the avatar rises at full volume.
+sway_enabled = false       # Idle drift — OFF by default (many models look better
+                           # standing still); opt in per character.
+sway_amplitude = 3         # Peak horizontal px of idle drift.
+sway_period = 6.0          # Seconds per full sway cycle.
+```
+
+Motion is cheap: the compositor already overlays layers, and the offset is just
+a translated blit (a straight-copy fast path when `(0, 0)`). The bob inherits the
+`[audio]` envelope's attack/release, so it feels as instant as the mouth; sway is
+a slow Lissajous drift that applies only while the mouth is at rest (closed).
+When any motion component is on, the render thread switches from event-driven to
+a fixed `[webcam].fps` cadence — a few extra renders/sec, still off the audio
+thread.
+
 ### Audio notes (Linux / PipeWire)
 
 `rusty-tuber` uses `cpal`, whose Linux backend is ALSA. On a PipeWire system it
@@ -374,6 +464,13 @@ sees a few generic devices (`pipewire`, `pulse`, `default`):
 
 Run `rusty-tuber list-audio-devices` any time to see the current options.
 
+Capture is **self-healing**: if the device is missing at start-up it retries with
+backoff (up to 10 s); if the stream errors mid-run (a USB mic is unplugged) it
+drops the stream and re-establishes capture; and in auto input mode it re-picks
+the default device when its name changes (e.g. a headset becomes the default).
+The last case is best-effort — a physical swap behind a PipeWire/Pulse "default"
+node can be invisible to ALSA — so the stream-error path is the primary recovery.
+
 ---
 
 ## How it works
@@ -382,37 +479,50 @@ Run `rusty-tuber list-audio-devices` any time to see the current options.
 mic/loopback ──cpal──▶ audio (RMS + asymmetric envelope) ─┐
                                                             ├─▶ state task (single owner)
 stdin ──text commands──▶ control ──────────────────────────┘     │  effective (emotion, mouth, eyes, volume)
-                                                                  │  → COMPOSITOR renders one RGBA frame on visible change
-   ┌──────────────────────────────────────────────────────────────┘  (watch channel)
+OSC (UDP) ──▶ osc server ─────────────────────────────────┘     │  → COMPOSITOR renders one RGBA frame on visible change
+                                                                  │    (watch channel)
+   ┌──────────────────────────────────────────────────────────────┘
    ▼
    webcam sink ──YUYV/BGR4 + chroma bg──▶  /dev/videoN (v4l2loopback)
-                                          │
+   OSC state mirror ◀── broadcast ── state                        │
    OBS / Zoom / Discord ◀── read as a normal camera (+ Chroma Key)
 ```
 
 - **`config.rs`** — typed, validated `config.toml` parsing (`[audio]`, `[blink]`,
-  `[webcam]`, etc.).
+  `[webcam]`, `[osc]`, etc.).
 - **`assets.rs`** — layered catalog loader (base/mouths/eyes + emotion eye-sets)
   + nearest-level fallback quantizer.
 - **`audio.rs`** — cpal capture, asymmetric envelope follower, lock-free RMS,
-  `list-audio-devices`.
+  `list-audio-devices`, and a capture supervisor that retries start-up failures
+  with backoff, restarts on stream errors (e.g. a USB mic unplugged), and
+  re-picks a changed default input device.
 - **`compositor.rs`** — decodes layers once (caching each one's opaque bounding
-  box), scales them to `[webcam].output_size` (Lanczos3, one-time), pre-composites
-  the static base, and renders each frame via a bounding-box-cropped alpha-over
-  of the eye/mouth/anim layers (sparse layers touch only their occupied pixels).
+  box), scales them to the output frame (`[webcam].output_size` or
+  `output_width`×`output_height`, Lanczos3, one-time, fit-letterboxed),
+  pre-composites the static base, and renders each frame via a
+  bounding-box-cropped alpha-over of the eye/mouth/anim layers (sparse layers
+  touch only their occupied pixels). An optional per-frame `offset` translates
+  the whole avatar for head motion (a straight-copy fast path when `(0, 0)`).
 - **`state.rs`** — single async owner; resolves state and posts a lightweight
   `RenderRequest` to a dedicated render thread (coalesced to `[webcam].fps`,
   since the webcam can't consume more). Token-race-safe revert timers, the blink
-  scheduler, and runtime mouth-config + envelope.
+  scheduler, and runtime mouth-config + envelope. When `[motion]` is active the
+  render thread switches to a fixed `fps` cadence and computes the head-motion
+  offset from the shared smoothed-volume atomic plus wall-clock time.
 - **`webcam.rs`** *(Linux)* — v4l2loopback sink: alpha-overs the avatar onto a
   chroma colour **or** a background image with an RGBA→YUYV (or BGR4) convert,
   advertises the frame interval via `VIDIOC_S_PARM`, and writes a steady
   `fps` stream (default) so OBS can't stall/backlog — opening the device
   `O_NONBLOCK` so a busy reader surfaces as a *dropped* frame (smooth) instead
   of *blocking* (laggy). `steady = false` restores event-driven, zero-idle-CPU
-  behaviour for WebRTC-only setups. Auto-detects the device.
+  behaviour for WebRTC-only setups. Auto-detects the device. The v4l2 ioctl
+  structs are modelled as `#[repr(C)]` types with compile-time size/alignment
+  assertions (no hand-rolled byte offsets).
 - **`control.rs`** — dependency-free stdin command reader; the seam for hotkeys
   / scripts.
+- **`osc.rs`** — UDP OSC frontend: maps inbound messages onto the same
+  `StateCommand` channel (`/emotion`, `/mouth`, `/eyes`, …) and optionally
+  mirrors `StateUpdate`s back out as `/state` for a dashboard.
 - **`protocol.rs`** — avatar domain types (`MouthState`/`EyeState`, the layered
   `LayerCatalog`, `MouthConfig`, `EnvelopeConfig`) plus `ServerMessage`, the
   broadcast-channel observation type for embedding code.
@@ -425,10 +535,11 @@ coalesced to the webcam's consumption rate.
 
 ### Performance & profiling
 
-The pipeline cost scales with `[webcam].output_size`² (composite, alpha-over
-blend, and device write all touch every output pixel), so this is the dominant
-perf lever: 512² is ~16× cheaper than 2048² native art and is plenty for a
-webcam source that OBS scales anyway. At 512² a frame is render ~0.35 ms +
+The pipeline cost scales with the output frame's pixel count
+(`[webcam].output_size`², or `output_width`×`output_height` — composite,
+alpha-over blend, and device write all touch every output pixel), so this is the
+dominant perf lever: 512² is ~16× cheaper than 2048² native art and is plenty
+for a webcam source that OBS scales anyway. At 512² a frame is render ~0.35 ms +
 write ~0.17 ms on a modest box — ~1% of the 30 ms budget.
 
 Built-in stage timings are logged at `debug` level every 60 frames — run with
@@ -467,7 +578,7 @@ perf report --no-children      # or: perf script | inferno-flamegraph > out.svg
 ```bash
 cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets        # unit tests (config/assets/state/compositor/webcam/protocol/audio/control)
+cargo test --all-targets        # unit tests (config/assets/state/compositor/webcam/protocol/audio/control/osc)
 cargo deny check                # advisories + licenses + bans (CI runs this)
 RUST_LOG=debug cargo run        # verbose logging
 ```

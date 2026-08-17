@@ -54,6 +54,16 @@ impl MouthState {
         }
     }
 
+    /// Lowercase name, matching the serde + OSC representations.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MouthState::Closed => "closed",
+            MouthState::Partial => "partial",
+            MouthState::Medium => "medium",
+            MouthState::Open => "open",
+        }
+    }
+
     /// Case-insensitive parse, tolerant of the JSON-serialized form.
     pub fn from_str_ci(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
@@ -168,6 +178,14 @@ pub enum EyeState {
 }
 
 impl EyeState {
+    /// Lowercase name, matching the serde + OSC representations.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EyeState::Open => "open",
+            EyeState::Closed => "closed",
+        }
+    }
+
     /// Case-insensitive parse, tolerant of the JSON-serialized form.
     pub fn from_str_ci(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {

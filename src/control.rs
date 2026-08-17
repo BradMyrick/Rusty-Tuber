@@ -112,7 +112,7 @@ fn parse(line: &str) -> Parsed {
 /// If `cmd` names an emotion that isn't in the catalog, return a heads-up so
 /// the operator knows it'll fall back to the default eyes (rather than silently
 /// doing nothing). The command is still forwarded either way.
-fn emotion_warning(
+pub(crate) fn emotion_warning(
     cmd: &StateCommand,
     catalog: &AssetCatalog,
 ) -> Option<String> {

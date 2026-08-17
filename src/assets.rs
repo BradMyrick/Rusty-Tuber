@@ -309,7 +309,7 @@ mod tests {
         p
     }
 
-    fn make_catalog_root(dir: &tempdir_shim::Dir) -> PathBuf {
+    fn make_catalog_root(dir: &tempfile::TempDir) -> PathBuf {
         let root = dir.path().to_path_buf();
         // base body
         touch(root.join("base/body.png"));
@@ -328,7 +328,7 @@ mod tests {
         root
     }
 
-    fn make_minimal_root(dir: &tempdir_shim::Dir) -> PathBuf {
+    fn make_minimal_root(dir: &tempfile::TempDir) -> PathBuf {
         let root = dir.path().to_path_buf();
         touch(root.join("base/body.png"));
         // 2-frame mouth (snapping)
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn loads_layered_catalog() {
-        let d = tempdir_shim::Dir::new();
+        let d = tempfile::tempdir().unwrap();
         let root = make_catalog_root(&d);
         let cat = AssetCatalog::load(&root).unwrap();
         assert_eq!(cat.0.base, vec!["base/body.png".to_string()]);
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn mouth_snaps_to_nearest_when_partial_set() {
-        let d = tempdir_shim::Dir::new();
+        let d = tempfile::tempdir().unwrap();
         let root = make_minimal_root(&d);
         let cat = AssetCatalog::load(&root).unwrap();
         // only closed + open: partial(1) snaps to closed(0), medium(2) to open(3)
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn eyes_resolve_for_default_and_emotion() {
-        let d = tempdir_shim::Dir::new();
+        let d = tempfile::tempdir().unwrap();
         let root = make_catalog_root(&d);
         let cat = AssetCatalog::load(&root).unwrap();
         // default eyes
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn eyes_are_optional() {
-        let d = tempdir_shim::Dir::new();
+        let d = tempfile::tempdir().unwrap();
         let root = d.path().to_path_buf();
         touch(root.join("base/body.png"));
         touch(root.join("mouths/closed.png"));
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn missing_mouths_open_is_fatal() {
-        let d = tempdir_shim::Dir::new();
+        let d = tempfile::tempdir().unwrap();
         let root = d.path().to_path_buf();
         touch(root.join("base/body.png"));
         touch(root.join("eyes/open.png"));
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn empty_base_is_fatal() {
-        let d = tempdir_shim::Dir::new();
+        let d = tempfile::tempdir().unwrap();
         let root = d.path().to_path_buf();
         fs::create_dir_all(root.join("base")).unwrap(); // empty base dir
         touch(root.join("mouths/closed.png"));
@@ -438,35 +438,5 @@ mod tests {
         touch(root.join("eyes/open.png"));
         let err = AssetCatalog::load(&root).unwrap_err();
         assert!(format!("{err:#}").contains("base body"));
-    }
-
-    // Minimal tempdir helper so we don't pull the `tempfile` dev-dep just for assets.
-    mod tempdir_shim {
-        use std::path::{Path, PathBuf};
-        pub struct Dir(PathBuf);
-        impl Dir {
-            pub fn new() -> Self {
-                let mut p = std::env::temp_dir();
-                p.push(format!("rusty-tuber-{}", std::process::id()));
-                p.push(format!(
-                    "{}-{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos(),
-                    std::thread::current().name().unwrap_or("t")
-                ));
-                std::fs::create_dir_all(&p).unwrap();
-                Dir(p)
-            }
-            pub fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
     }
 }
