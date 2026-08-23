@@ -31,9 +31,14 @@ mode = "visemes"
 # trigger endpoints (GET /status, POST /viseme /mouth /eyes /emotion /reload
 # /character /shutdown) for companion tools such as the stream-deck page.
 # watch_config reloads config.toml automatically when it changes on disk.
+# Loopback by default: the control plane has NO AUTHENTICATION — binding
+# 0.0.0.0 lets anything on your LAN (including websites, via no-cors POSTs)
+# drive the avatar, rewrite config.toml, and shut the process down. Only
+# bind 0.0.0.0 on a trusted network, and note the endpoints log an audit
+# trail with the peer address.
 [control]
 enabled = true
-http_addr = "0.0.0.0:9090"
+http_addr = "127.0.0.1:9090"
 watch_config = true
 
 # Sound-recognition (viseme) classifier. Only used when [mouth].mode = "visemes".

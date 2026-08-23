@@ -34,11 +34,16 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Upper bound on a request body (all endpoints take tiny JSON objects).
 const MAX_BODY: usize = 64 * 1024;
 const MAX_HEAD: usize = 8 * 1024;
+/// Per-phase I/O timeout: a client that stalls mid-request (or never reads
+/// the response) is dropped instead of parking a task + socket forever.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum simultaneously-served connections (slowloris bound).
+const MAX_CONNECTIONS: usize = 32;
 
 /// Shared status the HTTP server reports. `character`/`mouth_mode`/
 /// `pipeline_up` are refreshed by the supervisor whenever a core is built or
@@ -142,13 +147,22 @@ pub async fn spawn_server(
         watch_state,
     };
     tokio::spawn(async move {
+        let conn_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         loop {
-            let Ok((socket, peer)) = listener.accept().await else {
+            let Ok((mut socket, peer)) = listener.accept().await else {
+                continue;
+            };
+            // Bound concurrent connections: when the pool is exhausted,
+            // close immediately instead of queuing unbounded tasks.
+            let Ok(permit) = conn_slots.clone().try_acquire_owned() else {
+                warn!(%peer, "control server connection limit reached");
+                let _ = socket.shutdown().await;
                 continue;
             };
             let ctx = ctx.clone();
             tokio::spawn(async move {
                 handle_conn(socket, peer, ctx).await;
+                drop(permit);
             });
         }
     });
@@ -194,16 +208,27 @@ async fn handle_conn(
     peer: std::net::SocketAddr,
     ctx: HttpCtx,
 ) {
-    let req = match read_request(&mut socket).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err(e) => {
-            let _ = respond(
-                &mut socket,
-                400,
-                &json!({"error": format!("bad request: {e}")}).to_string(),
+    // Every phase is bounded by IO_TIMEOUT so a stalling client can't park
+    // this task (and its connection slot) forever.
+    let req = match tokio::time::timeout(IO_TIMEOUT, read_request(&mut socket))
+        .await
+    {
+        Ok(Ok(Some(r))) => r,
+        Ok(Ok(None)) => return,
+        Ok(Err(e)) => {
+            let _ = tokio::time::timeout(
+                IO_TIMEOUT,
+                respond(
+                    &mut socket,
+                    400,
+                    &json!({"error": format!("bad request: {e}")}).to_string(),
+                ),
             )
             .await;
+            return;
+        }
+        Err(_) => {
+            debug!(%peer, "control connection timed out reading request");
             return;
         }
     };
@@ -214,7 +239,8 @@ async fn handle_conn(
     }
 
     let (code, body) = route(&req, peer, &ctx).await;
-    let _ = respond(&mut socket, code, &body).await;
+    let _ = tokio::time::timeout(IO_TIMEOUT, respond(&mut socket, code, &body))
+        .await;
 }
 
 /// Read one HTTP/1.1 request: request line, headers, then Content-Length
@@ -254,12 +280,28 @@ async fn read_request(
         .unwrap_or_default()
         .to_string();
     let mut content_length = 0usize;
+    let mut saw_transfer_encoding = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                content_length = v.trim().parse().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "malformed Content-Length",
+                    )
+                })?;
+            } else if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+                saw_transfer_encoding = true;
             }
         }
+    }
+    if saw_transfer_encoding {
+        // We only implement Content-Length bodies; chunked requests would be
+        // silently mis-read as bodyless. Reject explicitly instead.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Transfer-Encoding is not supported",
+        ));
     }
     if content_length > MAX_BODY {
         return Err(std::io::Error::new(
@@ -335,7 +377,7 @@ async fn route(
         ("GET", "/status") => get_status(status, cores).await,
         ("GET", "/characters") => get_characters(characters_dir),
         ("POST", "/viseme") => {
-            with_core(cores, |cmd_tx| {
+            with_core(peer, "/viseme", cores, |cmd_tx| {
                 let name = body_str(req, "name");
                 match name.as_deref() {
                     Some("auto") | None => {
@@ -352,7 +394,7 @@ async fn route(
             .await
         }
         ("POST", "/mouth") => {
-            with_core(cores, |cmd_tx| {
+            with_core(peer, "/mouth", cores, |cmd_tx| {
                 let level = body_str(req, "level");
                 match level.as_deref() {
                     Some("auto") | None => {
@@ -371,7 +413,7 @@ async fn route(
             .await
         }
         ("POST", "/eyes") => {
-            with_core(cores, |cmd_tx| {
+            with_core(peer, "/eyes", cores, |cmd_tx| {
                 let state = body_str(req, "state");
                 match state.as_deref() {
                     Some("auto") | None => {
@@ -390,7 +432,7 @@ async fn route(
             .await
         }
         ("POST", "/emotion") => {
-            with_core(cores, |cmd_tx| {
+            with_core(peer, "/emotion", cores, |cmd_tx| {
                 if let Some(default) = body_str(req, "default") {
                     return send(cmd_tx, StateCommand::SetDefault(default));
                 }
@@ -432,18 +474,50 @@ async fn route(
             let _ = shutdown.send(true);
             ok(&json!({"ok": true}))
         }
-        _ => (404, json!({"error": "not found"}).to_string()),
+        _ => {
+            // Distinguish "unknown path" from "known path, wrong method".
+            let known = matches!(
+                req.path.as_str(),
+                "/status"
+                    | "/characters"
+                    | "/viseme"
+                    | "/mouth"
+                    | "/eyes"
+                    | "/emotion"
+                    | "/reload"
+                    | "/character"
+                    | "/shutdown"
+            );
+            if known {
+                (405, json!({"error": "method not allowed"}).to_string())
+            } else {
+                (404, json!({"error": "not found"}).to_string())
+            }
+        }
     }
 }
 
 /// Run an endpoint handler against the running core's command channel; 503
-/// with a recovery hint when no core is running.
-async fn with_core<F>(cores: &Arc<CoreHandles>, f: F) -> (u16, String)
+/// with a recovery hint when no core is running. Successful mutations are
+/// audit-logged with the peer address (the control plane has no auth, so the
+/// log is the only record of who drove the avatar).
+async fn with_core<F>(
+    peer: std::net::SocketAddr,
+    endpoint: &'static str,
+    cores: &Arc<CoreHandles>,
+    f: F,
+) -> (u16, String)
 where
     F: FnOnce(&mpsc::UnboundedSender<StateCommand>) -> (u16, String),
 {
     match cores.current() {
-        Some(core) => f(&core.cmd_tx),
+        Some(core) => {
+            let r = f(&core.cmd_tx);
+            if r.0 == 200 {
+                info!(%peer, endpoint, "avatar command accepted");
+            }
+            r
+        }
         None => (
             503,
             json!({

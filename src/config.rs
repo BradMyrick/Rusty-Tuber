@@ -228,7 +228,12 @@ fn default_control_enabled() -> bool {
     true
 }
 fn default_control_http_addr() -> String {
-    "0.0.0.0:9090".into()
+    // Loopback by default (same posture as OSC): the control plane carries no
+    // authentication, so it must not be reachable from the LAN unless the
+    // operator explicitly opts in with "0.0.0.0:9090" — and understands that
+    // anything on the LAN (including websites via no-cors POSTs) can then
+    // drive the avatar, rewrite config.toml, and shut the process down.
+    "127.0.0.1:9090".into()
 }
 
 impl Default for ControlSettings {
