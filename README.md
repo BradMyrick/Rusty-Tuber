@@ -69,7 +69,7 @@ On startup you'll see something like:
 ```
 INFO loaded asset catalog emotions=[] base=["base/body.png"]
 INFO loaded animation group group=worms instances=5 frames=2
-INFO compositor ready width=2048 height=2048 layers=4 anim_instances=5
+INFO compositor ready width=512 height=512 layers=4 anim_instances=5
 INFO auto-detected v4l2loopback device device=/dev/video2 name=Rusty-Tuber
 INFO virtual webcam output started device=/dev/video2 width=512 height=512 format=Yuyv fps=30
 INFO audio capture running
@@ -126,12 +126,14 @@ generator for a smoke test. See [`training/README.md`](training/README.md) for
 the GPU-server workflow. The quick summary of the contract:
 
 1. **Features.** Match Rusty-Tuber exactly: 25 ms Hann window, 10 ms hop,
-   40 log-mel bins (the `mel_filterbank` code in `src/viseme.rs` is the
-   reference; replicate it, or use `torchaudio` with matching settings and no
-   per-utterance normalisation).
+   40 log-mel bins. The `mel_filterbank` code in `src/viseme.rs` is the
+   reference — use `training/features.py` (a verified line-by-line port)
+   rather than `torchaudio`/`librosa`, whose mel defaults (Slaney scaling,
+   normalisation choices) do **not** match this filterbank.
 2. **Labels.** Use a phoneme-aligned corpus (TIMIT, or Montreal Forced Aligner
-   over LibriSpeech). Map each frame's phoneme to a viseme with the table at
-   the top of this file; drop silence frames or label them as the `rest` class.
+   over LibriSpeech). Map each frame's phoneme to a viseme with the table in
+   [`training/phonemes.py`](training/phonemes.py); drop silence frames or
+   label them as the `rest` class.
 3. **Model.** A small net is enough — e.g. `Conv1d(40→64, k=3) → ReLU →
    Conv1d(64→64) → GAP → Linear(64, classes)` — a few hundred KB in ONNX.
 4. **Export** with the exact input/output names and dynamic-friendly shape:
@@ -433,12 +435,18 @@ python3 scripts/gen_placeholder_assets.py   # needs Pillow
 ## HTTP control + hot reload
 
 Rusty-Tuber serves a tiny HTTP control plane (`[control]`, default
-`0.0.0.0:9090`) for companion tools — e.g. the stream-deck page in
-`~/Repos/stream-deck`. All responses carry permissive CORS headers.
+`127.0.0.1:9090`) for companion tools (a Stream Deck page, scripts,
+dashboards). The default binds **loopback only**: the control plane carries
+no authentication, so binding `0.0.0.0` exposes avatar control, `config.toml`
+rewrites (`/character`), and `/shutdown` to everything on your LAN —
+including websites, via `no-cors` POSTs from any page you visit while on
+that network. Opt in knowingly. All responses carry permissive CORS headers
+(for same-machine browser tools), and every mutating endpoint logs an audit
+line with the peer address.
 
 | Endpoint | Body | Action |
 |---|---|---|
-| `GET /status` | — | JSON: config, character, emotions, visemes, live state |
+| `GET /status` | — | JSON: config, character, emotions, visemes, live state; `pipeline: "running"/"down"` |
 | `GET /characters` | — | installable characters under `assets/characters/` |
 | `POST /viseme` | `{"name":"s_z"}` / `{"name":"auto"}` | force/clear viseme |
 | `POST /mouth` | `{"level":"closed\|partial\|medium\|open\|auto"}` | force/clear mouth level |
@@ -454,7 +462,12 @@ streaming. Edit `config.toml` (or POST `/character`) and trigger a reload via
 file — `watch_config = true` picks up mtime changes automatically. The old
 pipeline (assets, model, audio, webcam output) is torn down and rebuilt from
 the fresh config without restarting the process; a config that fails to
-re-parse keeps the previous pipeline running.
+re-parse keeps the previous pipeline running. The control surfaces (stdin,
+HTTP, OSC, config watcher) are process-lifetime: they keep serving across
+reloads — and even while a broken config leaves the pipeline down
+(state-changing endpoints answer 503 with a recovery hint until you fix the
+config and reload). Only the control planes' own bind addresses
+(`[control].http_addr`, `[osc]` addresses) are read at startup.
 
 ```bash
 curl http://localhost:9090/status
@@ -469,15 +482,15 @@ curl -X POST http://localhost:9090/character -d '{"name":"fudder"}'
 sample_rate = 44100        # Target rate (cpal negotiates; not guaranteed).
 latency = "low"            # "low" (~256-frame buffers, ~6ms) | "stable" (~1024, ~23ms).
 # buffer_size = 256        # Optional explicit override; omit to use the latency preset.
-attack_ms = 6              # Envelope attack — mouth-open responsiveness. Smaller = snappier.
-release_ms = 110           # Envelope release — mouth-close smoothness. Larger = less flutter.
+attack_ms = 5              # Envelope attack — mouth-open responsiveness. Smaller = snappier.
+release_ms = 30            # Envelope release — mouth-close smoothness. Larger = less flutter.
 mode = "input"             # "input" (mic) | "loopback" (system output)
-device = ""                # "" = system default; else a name from --list-audio-devices.
+device = ""                # "" = system default; else a name from `list-audio-devices`.
 
-[thresholds]               # RMS level that opens each mouth level. partial < medium < open.
-partial = 0.02
-medium = 0.08
-open = 0.18
+[thresholds]               # RMS levels in [0, 1]. partial < medium < open.
+partial = 0.01
+medium = 0.03
+open = 0.08
 # Optional: active mouth levels (default = all four). Lowest enabled = resting.
 # Disable one to use fewer positions, e.g. 3:
 #   enabled = ["partial", "medium", "open"]
@@ -485,9 +498,11 @@ open = 0.18
 [mouth]                    # Mouth driver: "levels" (RMS → four levels, default)
 mode = "levels"            # or "visemes" (sound-recognition → nine shapes).
 
-[control]                  # HTTP control plane + hot reload (stream-deck page).
+[control]                  # HTTP control plane + hot reload (companion tools).
 enabled = true             # GET /status /characters; POST /viseme /mouth /eyes
-http_addr = "0.0.0.0:9090" # /emotion /reload /character /shutdown.
+http_addr = "127.0.0.1:9090" # /emotion /reload /character /shutdown. Loopback by
+                           # default — the plane has no auth; "0.0.0.0:9090"
+                           # exposes it to the LAN (your call, know the risk).
 watch_config = true        # Auto-reload when config.toml changes on disk.
 
 [viseme]                   # Sound-recognition classifier. Used when mode = "visemes".
@@ -496,7 +511,7 @@ n_mels = 40                # Mel filterbank bins per frame.
 window_ms = 25             # Analysis window length (ms).
 hop_ms = 10                # Frame hop (ms) — also the classifier's cadence.
 context_frames = 16        # Mel frames fed to the model per inference.
-classes = 8                # 7 visemes, or 8 if the model also emits a "rest" class.
+classes = 10               # 9 visemes, or 10 if the model also emits a "rest" class.
 min_confidence = 0.2       # Below this confidence the mouth rests.
 hold_ms = 60               # Hold a classification this long before switching.
 silence_threshold = 0.005  # Short-time energy below which the mouth rests.
@@ -671,20 +686,37 @@ OSC (UDP) ──▶ osc server ────────────────�
   behaviour for WebRTC-only setups. Auto-detects the device. The v4l2 ioctl
   structs are modelled as `#[repr(C)]` types with compile-time size/alignment
   assertions (no hand-rolled byte offsets).
-- **`control.rs`** — dependency-free stdin command reader; the seam for hotkeys
-  / scripts.
-- **`osc.rs`** — UDP OSC frontend: maps inbound messages onto the same
-  `StateCommand` channel (`/emotion`, `/mouth`, `/eyes`, …) and optionally
-  mirrors `StateUpdate`s back out as `/state` for a dashboard.
+- **`viseme.rs`** — the sound-recognition path: streaming log-mel features
+  (25 ms Hann / 10 ms hop / 40 bins — mirrored exactly by
+  `training/features.py`), the tract-onnx classifier (with a startup
+  dummy-inference shape check and a deterministic energy fallback), and the
+  confidence/hold-time post-processor. Runs on its own supervised thread.
+- **`control.rs`** — dependency-free stdin command reader (process-lifetime);
+  also home to `CoreHandles`, the swappable slot through which every control
+  frontend reaches the running core across hot reloads.
+- **`http_control.rs`** — the HTTP control plane: request parsing with strict
+  size/timeout/connection limits, the JSON endpoints, the hardened
+  `/character` config rewriter (charset + existence checks, atomic
+  temp+rename write), and the config-file watcher. Peer-address audit
+  logging on every mutating endpoint.
+- **`osc.rs`** — UDP OSC frontend (process-lifetime): maps inbound messages
+  onto the same `StateCommand` channel (`/emotion`, `/mouth`, `/viseme`,
+  `/reload`, …) and optionally mirrors `StateUpdate`s back out as `/state`
+  for a dashboard.
 - **`protocol.rs`** — avatar domain types (`MouthState`/`EyeState`, the layered
   `LayerCatalog`, `MouthConfig`, `EnvelopeConfig`) plus `ServerMessage`, the
   broadcast-channel observation type for embedding code.
 
-The hot path (audio callback) only computes an RMS and maybe sends one channel
-message — no allocation, no locking, no image work. The callback body is wrapped
-in `catch_unwind` so a panic can't unwind across the realtime → FFI boundary.
-Avatar compositing happens off the audio thread on a dedicated render thread,
-coalesced to the webcam's consumption rate.
+The hot path (audio callback) only computes an RMS, pushes samples into a
+lock-free ring, and stores the smoothed level in an atomic — no allocation, no
+locking, no channel sends, no image work. The callback body is wrapped in
+`catch_unwind` so a panic can't unwind across the realtime → FFI boundary. The
+state task polls the volume atomic (5 ms) instead of receiving channel
+messages from the callback. Avatar compositing happens off the audio thread on
+a dedicated render thread, coalesced to the webcam's consumption rate, with
+the previous frame's buffer reclaimed for reuse. Pipeline threads (audio,
+viseme, render, webcam) are supervised: a panic logs one loud error and the
+subsystem degrades visibly until reload, rather than dying silently.
 
 ### Performance & profiling
 
@@ -738,7 +770,9 @@ RUST_LOG=debug cargo run        # verbose logging
 
 CI (`.github/workflows/rust.yml`) runs fmt + clippy + test on every push and
 pull request, plus a weekly `cargo-deny` supply-chain audit (advisories,
-licenses, bans, sources).
+licenses, bans, sources) and a training-pipeline job (`ruff` over
+`training/` + `scripts/`, byte-compile, and a synthetic-data → 1-epoch train
+→ ONNX smoke test).
 
 ## License
 

@@ -237,10 +237,12 @@ pub enum StateCommand {
     /// Client forced a viseme mouth shape (disables the classifier until cleared).
     SetVisemeOverride(Viseme),
     /// Client updated the mouth-level configuration (enabled + thresholds).
+    /// Embedding-only surface: no shipped frontend (stdin/OSC/HTTP) sends it;
+    /// a program embedding this crate can live-tune the mouth mapping.
     SetMouthConfig(MouthConfig),
     /// Client updated the audio envelope (attack/release). Writes the shared
     /// atomics the realtime callback reads — applies to the live stream without
-    /// a restart.
+    /// a restart. Embedding-only surface (see [`StateCommand::SetMouthConfig`]).
     SetEnvelope(EnvelopeConfig),
     /// Internal: the blink scheduler closed the eyes.
     BlinkClose,
@@ -637,6 +639,12 @@ impl StateMachine {
                 self.broadcast_now();
             }
             StateCommand::SetMouthConfig(config) => {
+                // Embedding-supplied config: reject invalid values instead of
+                // applying a broken mouth mapping.
+                if let Err(e) = config.validate() {
+                    tracing::warn!(error = %e, "ignoring invalid SetMouthConfig");
+                    return;
+                }
                 // A change to enablement can move the resting mouth (e.g.
                 // disabling `closed` makes `partial` the resting level), so
                 // recompute the mic-driven mouth and broadcast state too.
@@ -651,6 +659,13 @@ impl StateMachine {
                 self.broadcast_now();
             }
             StateCommand::SetEnvelope(config) => {
+                // Embedding-supplied config: reject invalid values (the
+                // atomics are read by the realtime callback — NaN coefficients
+                // there would poison the envelope).
+                if let Err(e) = config.validate() {
+                    tracing::warn!(error = %e, "ignoring invalid SetEnvelope");
+                    return;
+                }
                 // Write the shared atomics the realtime callback reads — applies
                 // immediately to the live audio stream — then notify subscribers.
                 self.envelope.set(config.attack_ms, config.release_ms);

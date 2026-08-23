@@ -17,10 +17,13 @@
 //! | `default <name>` | Change the resting emotion. |
 //! | `mouth <closed\|partial\|medium\|open>` | Force a mouth level (ignores mic). |
 //! | `mouth auto` | Resume mic-driven mouth. |
+//! | `viseme <name>` | Force a viseme shape (viseme mode). |
+//! | `viseme auto` | Resume the viseme classifier. |
+//! | `reload` | Re-read `config.toml` and rebuild the pipeline. |
 //! | `eyes <open\|closed>` | Force eyes (pauses blinking). |
 //! | `eyes auto` | Resume blinking. |
 //! | `help` / `?` | Show the command list. |
-//! | `quit` / `exit` | Shut down. |
+//! | `quit` / `exit` | Shut the process down. |
 //!
 //! Commands are case-insensitive; blank lines are ignored.
 

@@ -2,9 +2,9 @@
 //!
 //! Drains mono samples from a lock-free ring buffer (written by the realtime
 //! audio callback), computes a log-mel spectrogram, and feeds a small ONNX
-//! classifier that maps the current articulatory gesture onto one of the eight
+//! classifier that maps the current articulatory gesture onto one of the nine
 //! [`Viseme`] mouth shapes. The result is posted to the state task as
-//! [`StateCommand::SetViseme`], mirroring how [`StateCommand::SetVolume`] flows.
+//! [`StateCommand::SetViseme`].
 //!
 //! Everything here runs **off the audio thread** (a dedicated OS thread): the
 //! realtime callback only does a lock-free `push_slice` of (downmixed) samples.
@@ -14,9 +14,11 @@
 //! The ONNX model (`[viseme].model`) takes a single input tensor of shape
 //! `[1, context_frames, n_mels]` (float32 log-mel frames) and emits `[1,
 //! classes]` logits. Class order follows [`Viseme::ALL`]:
-//! `p-b, w, o, e-h, t, k-c, l, v` — plus an optional trailing `rest`
-//! class when `[viseme].classes = 9`. When no model is configured (or it fails
-//! to load), an energy fallback drives the mouth so the avatar still reacts.
+//! `aa_ah, ee_ih, oh_ou, oo_w, mbp, fv, s_z, d_t_n, l_r` — plus an optional
+//! trailing `rest` class when `[viseme].classes = 10`. When no model is
+//! configured (or it fails to load), an energy fallback drives the mouth so
+//! the avatar still reacts. `training/features.py` mirrors the feature
+//! extraction below exactly; the two must stay in lockstep.
 
 use crate::audio::{EffectiveRate, SampleRing};
 use crate::config::VisemeSettings;

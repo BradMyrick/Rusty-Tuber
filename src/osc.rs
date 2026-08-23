@@ -8,15 +8,18 @@
 //!
 //! ## Inbound addresses
 //!
-//! | address       | argument              | effect                         |
-//! |---------------|-----------------------|--------------------------------|
-//! | `/emotion`    | string name           | trigger an eye-expression set  |
-//! | `/clear`      | —                     | drop the emotion override      |
-//! | `/default`    | string name           | change the resting emotion     |
-//! | `/mouth`      | int 0–3 or name       | force a mouth level            |
-//! | `/mouth/auto` | —                     | resume mic-driven mouth        |
-//! | `/eyes`       | int 0–1 or name       | force eyes open/closed         |
-//! | `/eyes/auto`  | —                     | resume blinking                |
+//! | address        | argument              | effect                         |
+//! |----------------|-----------------------|--------------------------------|
+//! | `/emotion`     | string name           | trigger an eye-expression set  |
+//! | `/clear`       | —                     | drop the emotion override      |
+//! | `/default`     | string name           | change the resting emotion     |
+//! | `/mouth`       | int 0–3 or name       | force a mouth level            |
+//! | `/mouth/auto`  | —                     | resume mic-driven mouth        |
+//! | `/viseme`      | int 0–8 or name       | force a viseme shape           |
+//! | `/viseme/auto` | —                     | resume the viseme classifier   |
+//! | `/eyes`        | int 0–1 or name       | force eyes open/closed         |
+//! | `/eyes/auto`   | —                     | resume blinking                |
+//! | `/reload`      | —                     | rebuild the pipeline from disk |
 //!
 //! ## Outbound addresses
 //!

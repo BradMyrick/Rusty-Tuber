@@ -6,10 +6,9 @@ rust-version = "1.88"
 description = "Headless high-performance PNG-Tuber: drive a PNG avatar from your mic into a virtual webcam (v4l2loopback)."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/BradMyrick/Rusty-Tuber"
-
-[[bin]]
-name = "rusty-tuber"
-path = "src/main.rs"
+readme = "README.md"
+keywords = ["png-tuber", "vtuber", "virtual-webcam", "v4l2loopback", "avatar"]
+categories = ["multimedia::video", "multimedia::audio"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std", "net"] }

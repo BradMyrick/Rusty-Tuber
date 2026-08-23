@@ -8,7 +8,7 @@ latency = "low"     # "low" (~256-frame buffers, ~6ms) | "stable" (~1024, ~23ms)
 attack_ms = 5   # Envelope attack — mouth-open responsiveness. Smaller = snappier.
 release_ms = 30 # Envelope release — mouth-close smoothness. Larger = less flutter.
 mode = "input"  # "input" (mic) | "loopback" (system output via a monitor device)
-device = ""     # "" = system default. Else exact name from `rusty-tuber --list-audio-devices`.
+device = ""     # "" = system default. Else exact name from `rusty-tuber list-audio-devices`.
 
 [thresholds]
 # RMS level that must be exceeded to open the mouth to each level.
@@ -21,7 +21,7 @@ enabled = ["closed", "partial", "medium", "open"]
 
 # Mouth driver. "levels" (default) maps RMS volume onto the four mouth levels
 # above. "visemes" runs the sound-recognition classifier ([viseme]) and picks
-# one of eight viseme mouth shapes from visemes/*.png instead — used by the
+# one of the nine viseme mouth shapes from visemes/*.png instead — used by the
 # "baldie" character.
 [mouth]
 mode = "visemes"

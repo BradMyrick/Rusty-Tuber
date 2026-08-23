@@ -49,7 +49,8 @@ pub enum MouthMode {
 /// A viseme mouth shape — the "baldie" sound-recognition mouth set, one frame
 /// per distinct articulatory gesture. Ordered so `as_str` matches the on-disk
 /// filename stems (`visemes/<name>.png`). The resting/silence mouth is a
-/// separate non-classifier asset (`visemes/closed.png`).
+/// separate non-classifier asset (`visemes/sil.png`; `closed.png` is a
+/// legacy alias).
 ///
 /// Class order (index 0..8) — must match `training/phonemes.py` and the ONNX
 /// model's output:

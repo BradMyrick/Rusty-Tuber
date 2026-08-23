@@ -19,7 +19,7 @@
 //! - `audio.device` non-empty  -> exact device-name match.
 //! - `audio.mode = "input"`    -> system default input (mic).
 //! - `audio.mode = "loopback"` -> first device whose name contains "monitor"
-//!   (PipeWire exposes sink monitors this way). Use `--list-audio-devices` to
+//!   (PipeWire exposes sink monitors this way). Use `list-audio-devices` to
 //!   find the exact name.
 
 use crate::config::{AudioMode, AudioSettings};
@@ -91,7 +91,7 @@ impl EnvelopeControl {
     }
 }
 
-/// Entry describing an input device, for the `--list-audio-devices` command.
+/// Entry describing an input device, for the `list-audio-devices` command.
 pub struct DeviceInfo {
     pub name: String,
     pub is_monitor: bool,
@@ -148,7 +148,7 @@ fn pick_device(audio: &AudioSettings) -> Result<Device> {
             }
         }
         bail!(
-            "audio device not found: {:?}. Run `rusty-tuber --list-audio-devices` to see options.",
+            "audio device not found: {:?}. Run `rusty-tuber list-audio-devices` to see options.",
             audio.device
         );
     }
@@ -169,7 +169,7 @@ fn pick_device(audio: &AudioSettings) -> Result<Device> {
             }
             bail!(
                 "no loopback (monitor) device found. \
-                 Run `rusty-tuber --list-audio-devices`; PipeWire sink monitors appear as \
+                 Run `rusty-tuber list-audio-devices`; PipeWire sink monitors appear as \
                  inputs ending in '.monitor'. If none is listed, create one with \
                  `pw-loopback -m '[Capture]' &` or pick a specific device name."
             );

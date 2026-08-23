@@ -189,7 +189,7 @@ impl ThresholdSettings {
 
 /// Mouth driver selection. `Levels` (default) is the original behaviour — the
 /// smoothed RMS volume maps onto the four mouth aperture levels. `Visemes` runs
-/// the sound-recognition classifier (`[viseme]`) and picks one of the seven
+/// the sound-recognition classifier (`[viseme]`) and picks one of the nine
 /// viseme mouth shapes from `visemes/*.png` instead.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MouthSettings {
