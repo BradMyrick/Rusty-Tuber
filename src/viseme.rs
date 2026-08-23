@@ -238,7 +238,7 @@ fn mel_filterbank(
 
 /// A pluggable viseme classifier. Returns raw logits, one per class (length
 /// `classes`; order follows [`Viseme::ALL`], with an optional trailing rest
-/// class when `classes == 9`).
+/// class when `classes == 10`).
 pub trait VisemeModel: Send + Sync {
     fn classify(
         &self,

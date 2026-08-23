@@ -6,15 +6,19 @@ Example (smoke test):
 
 Example (real data):
     python train.py --manifest data/timit/manifest.jsonl --epochs 30 \
-        --out viseme.onnx --classes 9
+        --out viseme.onnx --classes 10
 
 The exported ONNX matches Rusty-Tuber's contract: input ``mel`` of shape
 ``[1, context, n_mels]``, output ``logits`` of shape ``[1, classes]``.
+``--classes 10`` keeps the ``rest`` class (recommended: the model learns
+silence itself); ``--classes 9`` drops it and relies on Rusty-Tuber's RMS
+silence gate. Either way it must match ``[viseme].classes`` in config.toml.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 
 import numpy as np
 import torch
@@ -51,6 +55,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--margin-ms", type=float, default=0.0,
                    help="drop training frames this close to a phone boundary")
     p.add_argument("--no-check", action="store_true", help="skip onnxruntime check")
+    p.add_argument("--deterministic", action="store_true",
+                   help="request deterministic kernels (CUDA needs "
+                        "CUBLAS_WORKSPACE_CONFIG=:4096:8)")
     return p.parse_args()
 
 
@@ -98,6 +105,9 @@ def main() -> int:
     args = parse_args()
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
+    if args.deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True, warn_only=True)
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device: {device}")
@@ -154,6 +164,17 @@ def main() -> int:
     loss_fn = nn.CrossEntropyLoss(
         weight=class_weights(y, args.classes).to(device) if args.balance else None
     )
+    # Seeded DataLoader shuffling for reproducibility.
+    dl_gen = torch.Generator().manual_seed(args.seed)
+    train_dl.generator = dl_gen
+
+    # Export the BEST-validation epoch, not the last: on a tiny corpus the
+    # final epoch is often the most overfit. `<out>.pt` is the checkpoint of
+    # that best epoch (reloadable for fine-tuning or inspection).
+    ckpt_path = os.path.splitext(args.out)[0] + ".pt"
+    best_val_acc = -1.0
+    best_state = None
+    best_epoch = 0
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -179,9 +200,31 @@ def main() -> int:
                 v_total += by.size(0)
                 v_correct += (logits.argmax(1) == by).sum().item()
         val_acc = v_correct / max(1, v_total)
+        marker = ""
+        if val_acc >= best_val_acc:
+            best_val_acc = val_acc
+            best_epoch = epoch
+            best_state = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
+            torch.save(
+                {
+                    "state_dict": best_state,
+                    "val_acc": val_acc,
+                    "epoch": epoch,
+                    "args": vars(args),
+                },
+                ckpt_path,
+            )
+            marker = "  *"
         print(f"epoch {epoch:3d}  loss {loss_sum/max(1,total):.4f}  "
-              f"train_acc {train_acc:.3f}  val_acc {val_acc:.3f}")
+              f"train_acc {train_acc:.3f}  val_acc {val_acc:.3f}{marker}")
 
+    if best_state is None:
+        raise RuntimeError("no epoch trained — nothing to export")
+    print(f"exporting best epoch {best_epoch} (val_acc {best_val_acc:.3f}) "
+          f"from {ckpt_path}")
+    model.load_state_dict(best_state)
     export_onnx(model.cpu(), args.context, args.mels, args.out)
     if not args.no_check:
         check_onnx(args.out, args.context, args.mels, args.classes)

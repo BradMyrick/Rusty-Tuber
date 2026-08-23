@@ -15,12 +15,30 @@ matching inference in ``src/viseme.rs``.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 
 import numpy as np
 
 from features import log_mel
 from phonemes import SILENCE_PHONES, phone_to_viseme, viseme_to_index
+
+
+def resolve_audio(path: str, manifest_dir: str) -> str:
+    """Resolve a manifest audio path.
+
+    Absolute paths and paths that exist relative to the CWD are used as-is
+    (the behaviour of every real-data producer, which writes absolute paths).
+    Otherwise the path is resolved relative to the manifest's directory — so
+    generators that write bare filenames next to the manifest (e.g.
+    ``make_synthetic.py``) work no matter where you invoke training from.
+    """
+    if os.path.isabs(path) or os.path.exists(path):
+        return path
+    candidate = os.path.join(manifest_dir, path)
+    if os.path.exists(candidate):
+        return candidate
+    return path  # not found anywhere: let load_audio raise the real error
 
 
 def load_audio(path: str, target_sr: int) -> np.ndarray:
@@ -121,10 +139,13 @@ def build_dataset(
     ys: list[int] = []
     utt_ids: list[int] = []
 
+    manifest_dir = os.path.dirname(os.path.abspath(manifest_path))
     for uid, item in enumerate(load_manifest(manifest_path)):
         if cfg.max_utterances and uid >= cfg.max_utterances:
             break
-        audio = load_audio(item["audio"], cfg.sample_rate)
+        audio = load_audio(
+            resolve_audio(item["audio"], manifest_dir), cfg.sample_rate
+        )
         variants = [(audio, item["align"])]
         for s in cfg.augment_speeds:
             variants.append(speed_perturb(audio, item["align"], s))
@@ -141,16 +162,15 @@ def build_dataset(
                 continue
 
             margin_s = cfg.boundary_margin_ms / 1000.0
-            labels = [
-                (
-                    None
-                    if phone_at(var_align, t, margin_s) is None
-                    else viseme_to_index(
-                        phone_to_viseme(phone_at(var_align, t)), cfg.classes
+            labels = []
+            for t in times:
+                phone = phone_at(var_align, t, margin_s)
+                if phone is None:  # boundary-margin frame dropped
+                    labels.append(None)
+                else:
+                    labels.append(
+                        viseme_to_index(phone_to_viseme(phone), cfg.classes)
                     )
-                )
-                for t in times
-            ]
 
             for i in range(cfg.context - 1, frames.shape[0]):
                 y = labels[i]

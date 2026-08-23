@@ -109,7 +109,8 @@ def main() -> int:
 
     print(f"wrote {kept} utterances to {args.out}")
     if unknown:
-        print(f"WARNING: {len(unknown)} unmapped phones (mapped to rest): "
+        print(f"WARNING: {len(unknown)} unmapped phones "
+              f"(mapped to the neutral 'aa_ah' viseme, NOT rest): "
               f"{sorted(unknown)}")
     return 0
 

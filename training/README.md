@@ -15,9 +15,11 @@ training/
 ├── phonemes.py        phone → viseme class mapping (TIMIT phones)
 ├── dataset.py         manifest + audio → (causal windows, labels)
 ├── model.py           VisemeNet (small CNN)
-├── train.py           training loop + ONNX export
+├── train.py           training loop + best-val export + ONNX export
+├── loo_eval.py        leave-one-recording-out cross-validation
 ├── make_synthetic.py  smoke-test data generator (no real speech)
 ├── force_align.py     Wav2Vec2 CTC force-alignment (wav + transcript)
+├── stream_to_corpus.py  capture the mic while reading a script → corpus
 ├── prepare_recordings.py  wav + .txt pairs → .wav + .lab corpus
 ├── timit_to_manifest.py  TIMIT → manifest.jsonl
 ├── mfa_to_manifest.py    Montreal Forced Aligner → manifest.jsonl
@@ -109,12 +111,13 @@ Train:
 
 ```bash
 python training/train.py --manifest data/manifest.jsonl \
-    --epochs 30 --classes 9 --balance --out viseme.onnx
+    --epochs 30 --classes 10 --balance --out viseme.onnx
 ```
 
-`--classes 9` includes the model's own `rest` class; `--classes 8` drops rest
-frames and relies on Rusty-Tuber's RMS silence gate. Whatever you choose must
-match `[viseme].classes` in `config.toml`.
+`--classes 10` keeps the `rest` class (recommended — the model learns
+silence itself); `--classes 9` drops rest frames and relies on
+Rusty-Tuber's RMS silence gate. There is no `--classes 8`. Whatever you
+choose must match `[viseme].classes` in `config.toml`.
 
 ## 4. Ship it back
 
@@ -155,7 +158,10 @@ context_frames = 16  # match --context
   model — the net is a few hundred KB and runs in well under a millisecond on
   CPU. Keep `n_mels`/`context`/`channels` in the same ballpark and it stays
   real-time.
-- **Phoneme mapping** in `phonemes.py` matches the 8-shape `visemes/` asset
-  set (`aa_ah…l_r` + `closed`; see the table in `phonemes.py`). Unknown phones map to the neutral
-  `o` class (not rest) so voiced audio is never labelled silence. Tune to
-  taste.
+- **Phoneme mapping** in `phonemes.py` matches the 9-shape `visemes/` asset
+  set (`aa_ah…l_r` + `sil`; see the table in `phonemes.py`). Unknown phones
+  map to the neutral `aa_ah` class (not rest) so voiced audio is never
+  labelled silence. Tune to taste.
+- **The export is the best-validation epoch, not the last one.** train.py
+  checkpoints `<out>.pt` whenever val accuracy improves and exports that
+  state — on a tiny corpus the last epoch is often the most overfit.

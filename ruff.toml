@@ -1,0 +1,13 @@
+# Ruff config for the training pipeline + scripts (run by CI).
+# Defaults (E4/E7/E9/F) plus isort-style import ordering.
+[lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[lint.isort]
+known-first-party = [
+    "dataset",
+    "features",
+    "model",
+    "phonemes",
+    "train",
+]

@@ -47,9 +47,64 @@ jobs:
       - name: Tests
         run: cargo test --all-targets --all-features
 
+  # The Python training pipeline shares a parity-critical contract with
+  # src/viseme.rs (features, class map, ONNX export). Lint it and prove the
+  # whole loop still runs: synthetic data -> 1-epoch train -> ONNX export.
+  training:
+    name: ruff + training smoke (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-training-${{ runner.os }}-${{ hashFiles('training/requirements.txt') }}
+
+      - name: Install training dependencies (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install onnxscript onnx onnxruntime soundfile
+          pip install ruff
+
+      - name: Lint (ruff)
+        run: ruff check training/ scripts/
+
+      - name: Byte-compile everything
+        run: python -m compileall -q training/ scripts/
+
+      - name: Smoke: synthetic data -> 1-epoch train -> ONNX
+        run: |
+          python training/make_synthetic.py --out-dir data/synthetic --count 8
+          python training/train.py \
+            --manifest data/synthetic/manifest.jsonl \
+            --epochs 1 --classes 10 --out viseme_smoke.onnx --no-check
+          test -s viseme_smoke.onnx
+
+      - name: Placeholder generator matches the runtime contract
+        run: |
+          python scripts/gen_placeholder_viseme.py \
+            --out fixture_check.onnx --frames 16 --mels 40 --classes 10
+          python - <<'EOF'
+          import onnx
+          m = onnx.load("fixture_check.onnx")
+          g = m.graph
+          ins = {i.name: [d.dim_value for d in i.type.tensor_type.shape.dim] for i in g.input}
+          outs = {o.name: [d.dim_value for d in o.type.tensor_type.shape.dim] for o in g.output}
+          assert ins == {"mel": [1, 16, 40]}, ins
+          assert outs == {"logits": [1, 10]}, outs
+          print("placeholder ONNX contract OK:", ins, "->", outs)
+          EOF
+
   # Supply-chain security: RUSTSEC advisories, banned crates, and license
-  # policy. Runs on PRs/pushes that touch the lockfile, plus the weekly
-  # schedule above so new advisories are caught even without activity.
+  # policy. Runs on every PR/push plus the weekly schedule above so new
+  # advisories are caught even without activity.
   audit:
     name: cargo-deny (advisories + licenses)
     runs-on: ubuntu-latest

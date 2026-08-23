@@ -10,8 +10,9 @@
 # Usage:  python3 scripts/gen_placeholder_assets.py
 # Requires Pillow.
 
-from PIL import Image, ImageDraw, ImageFont
 import os
+
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = os.path.join("assets", "characters", "default_macaw")
 W = H = 512

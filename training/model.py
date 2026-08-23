@@ -16,7 +16,7 @@ class VisemeNet(nn.Module):
         self,
         n_mels: int = 40,
         context: int = 16,
-        classes: int = 8,
+        classes: int = 10,  # 9 visemes + optional rest; must be 9 or 10
         channels: int = 64,
         dropout: float = 0.0,
     ):

@@ -12,8 +12,10 @@ Usage (in the venv with torch/torchaudio installed):
     python training/force_align.py data/recordings --out data/manifest.jsonl
 
 The corpus dir holds one ``.wav`` + one ``.lab`` (or ``.txt``) per utterance.
-Add ``--classes 7`` if you train without a rest class (silence frames are then
-dropped by ``dataset.py``; the default 8 keeps ``sil`` as a rest label).
+Silence segments (``sil``) are labelled as the ``rest`` class; train with
+``--classes 10`` to keep them, or ``--classes 9`` to drop silence frames
+(``dataset.py`` then skips them and Rusty-Tuber's RMS silence gate handles
+quiet).
 
 Requires:  torch, torchaudio, g2p-en  (``pip install g2p-en``)
 """
@@ -25,9 +27,9 @@ import json
 import os
 import re
 
+import soundfile as sf
 import torch
 import torchaudio
-import soundfile as sf
 
 from phonemes import PHONE_TO_VISEME
 

@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import os
+import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -26,13 +26,24 @@ from model import VisemeNet
 from train import class_weights
 
 
-def train_one(X: np.ndarray, y: np.ndarray, classes: int, epochs: int, dev: str):
+def train_one(
+    X: np.ndarray,
+    y: np.ndarray,
+    classes: int,
+    epochs: int,
+    dev: str,
+    seed: int = 0,
+):
+    # Seeded per fold so a rerun reproduces (init + shuffling both derive
+    # from the seed).
+    torch.manual_seed(seed)
     m = VisemeNet(classes=classes).to(dev)
     opt = torch.optim.Adam(m.parameters(), lr=1e-3)
     loss_fn = nn.CrossEntropyLoss(weight=class_weights(y, classes).to(dev))
     Xt, yt = torch.tensor(X), torch.tensor(y)
+    gen = torch.Generator().manual_seed(seed)
     for _ in range(epochs):
-        perm = torch.randperm(len(yt))
+        perm = torch.randperm(len(yt), generator=gen)
         for b in range(0, len(yt), 128):
             idx = perm[b : b + 128]
             bx, by = Xt[idx].to(dev), yt[idx].to(dev)
@@ -52,10 +63,14 @@ def main() -> int:
     p.add_argument("--margin-ms", type=float, default=0.0,
                    help="drop train frames this close to a phone boundary")
     p.add_argument("--tmp", default="data/_loo")
+    p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
 
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
     os.makedirs(args.tmp, exist_ok=True)
-    items = [json.loads(l) for l in open(args.manifest) if l.strip()]
+    with open(args.manifest) as f:
+        items = [json.loads(line) for line in f if line.strip()]
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     cfg = DatasetConfig(
         classes=args.classes,
@@ -79,7 +94,7 @@ def main() -> int:
             f.write(json.dumps(held) + "\n")
         Xv, yv, _ = build_dataset(held_p, eval_cfg)
 
-        m = train_one(X, y, args.classes, args.epochs, dev)
+        m = train_one(X, y, args.classes, args.epochs, dev, seed=args.seed)
         m.eval()
         with torch.no_grad():
             out = []

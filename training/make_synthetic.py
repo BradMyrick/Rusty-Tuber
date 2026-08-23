@@ -69,7 +69,9 @@ def silence(dur: float, sr: int) -> np.ndarray:
 
 
 def render_segment(viseme: str, dur: float, sr: int, rng) -> np.ndarray:
-    jitter = lambda v: v * (0.9 + 0.2 * rng.random())
+    def jitter(v: float) -> float:
+        return v * (0.9 + 0.2 * rng.random())
+
     if viseme == "aa_ah":
         # wide jaw drop: high F1, mid F2
         return vowel(dur, sr, jitter(750), jitter(1200), jitter(120), 0.25)
