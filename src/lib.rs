@@ -255,6 +255,7 @@ async fn run_core(
         anim_count,
         cfg.idle.timeout_secs,
         compositor.has_idle_layer(),
+        volume_atomic.clone(),
         cmd_tx.clone(),
         cmd_rx,
         bcast_tx.clone(),
@@ -346,7 +347,6 @@ async fn run_core(
     // retries start-up failures, restarts on stream errors (e.g. a USB mic
     // unplug), and re-picks a changed default input device. It returns when
     // the core's stop flag is set (reload/shutdown teardown).
-    let audio_cmd_tx = cmd_tx.clone();
     let audio_volume = volume_atomic.clone();
 
     // In viseme mode, the audio callback also feeds mono samples into a
@@ -390,7 +390,6 @@ async fn run_core(
             cfg.audio,
             envelope,
             audio_volume,
-            audio_cmd_tx,
             sample_ring,
             effective_rate,
             audio_stop,

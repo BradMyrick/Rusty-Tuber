@@ -515,6 +515,9 @@ pub fn spawn_viseme(
                 Vec::with_capacity(cfg.context_frames * cfg.n_mels);
             let mut last_sent: Option<Viseme> = None;
             let mut rate = sample_rate;
+            // Idle poll backoff: starts at 1 ms, doubles to 8 ms while no
+            // audio is arriving, resets on data.
+            let mut idle_sleep = Duration::from_millis(1);
             // The context window needs ~(context_frames × hop_ms) of audio;
             // anything much beyond that is backlog — drop it and jump to live.
             let keep_samples = sample_rate as usize
@@ -559,10 +562,15 @@ pub fn spawn_viseme(
                 }
                 let n = consumer.pop_slice(&mut scratch);
                 if n == 0 {
-                    // No data: brief park to avoid a busy-wait.
-                    std::thread::sleep(Duration::from_millis(1));
+                    // No data: brief park to avoid a busy-wait, backing off
+                    // while idle (data arrives at buffer cadence, ~6 ms, so a
+                    // 1 ms fixed poll just burns wakeups; the backoff resets
+                    // on the next buffer and stays well under one hop).
+                    std::thread::sleep(idle_sleep);
+                    idle_sleep = (idle_sleep * 2).min(Duration::from_millis(8));
                     continue;
                 }
+                idle_sleep = Duration::from_millis(1);
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }

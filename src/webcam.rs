@@ -520,17 +520,25 @@ pub fn spawn_webcam(
                 let mut max_write_us: u128 = 0;
                 let mut since_summary: u64 = 0;
                 let summary_every: u64 = 60;
+                // Error-log rate limit: a vanished device (module rmmod'd, fd
+                // revoked) fails every write at fps; log one line per summary
+                // window instead of a warn-storm at 30/s.
+                let mut logged_error_this_window = false;
 
                 // Steady mode drives writes on a fixed `fps` interval (and uses
                 // `has_changed` only to notice shutdown). Event mode blocks on
                 // `changed()` and writes only on a new frame.
                 let mut interval = if steady {
-                    let mut iv = tokio::time::interval(std::time::Duration::from_secs_f32(
-                        1.0 / fps.max(1) as f32,
-                    ));
+                    let mut iv = tokio::time::interval(
+                        std::time::Duration::from_secs_f32(
+                            1.0 / fps.max(1) as f32,
+                        ),
+                    );
                     // Don't bunch after a stall: push the next tick out by the
                     // overrun instead of firing catch-up bursts.
-                    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    iv.set_missed_tick_behavior(
+                        tokio::time::MissedTickBehavior::Delay,
+                    );
                     Some(iv)
                 } else {
                     None
@@ -590,11 +598,17 @@ pub fn spawn_webcam(
                             if n != out.len() {
                                 // v4l2loopback writes whole frames; a partial
                                 // write would split the boundary, so drop it.
-                                warn!(
-                                    wrote = n,
-                                    expected = out.len(),
-                                    "unexpected partial webcam write; dropping"
-                                );
+                                // Log at most once per summary window.
+                                if !logged_error_this_window {
+                                    logged_error_this_window = true;
+                                    warn!(
+                                        wrote = n,
+                                        expected = out.len(),
+                                        "unexpected partial webcam write; \
+                                         dropping (logging at most once per \
+                                         summary window)"
+                                    );
+                                }
                                 skipped += 1;
                             } else {
                                 written += 1;
@@ -606,7 +620,14 @@ pub fn spawn_webcam(
                             skipped += 1;
                         }
                         Err(e) => {
-                            warn!(error = %e, "webcam write failed; continuing");
+                            if !logged_error_this_window {
+                                logged_error_this_window = true;
+                                warn!(
+                                    error = %e,
+                                    "webcam write failed; continuing \
+                                     (logging at most once per summary window)"
+                                );
+                            }
                             skipped += 1;
                         }
                     }
@@ -625,6 +646,7 @@ pub fn spawn_webcam(
                         );
                         since_summary = 0;
                         max_write_us = 0;
+                        logged_error_this_window = false;
                     }
                 }
             });

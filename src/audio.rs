@@ -1,9 +1,11 @@
 //! Audio capture and analysis.
 //!
 //! Opens a cpal input stream (microphone or a PipeWire loopback *monitor*
-//! source), computes per-buffer RMS loudness, applies an exponential moving
-//! average for stability, and forwards the smoothed level to the state task as
-//! [`StateCommand::SetVolume`].
+//! source), computes per-buffer RMS loudness, and applies an exponential
+//! moving average for stability, published in a lock-free `AtomicU32` (the
+//! bit pattern of an `f32`). The state task polls that atomic — the callback
+//! itself never sends channel messages, since an unbounded-mpsc send
+//! allocates and takes locks, both off-limits on the realtime thread.
 //!
 //! The callback is lock-free: smoothing state lives in an `AtomicU32` storing
 //! the bit pattern of an `f32`, so the realtime audio thread never blocks.
@@ -21,7 +23,6 @@
 //!   find the exact name.
 
 use crate::config::{AudioMode, AudioSettings};
-use crate::state::StateCommand;
 use anyhow::{bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -33,7 +34,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender as SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 
 use ringbuf::HeapRb;
@@ -217,8 +217,10 @@ fn negotiate_config(
 /// alive for the lifetime of the application (dropping it stops capture).
 ///
 /// The smoothed envelope is written to `volume` (an `Arc<AtomicU32>` shared
-/// with the render thread, which reads it to drive head motion) **and** sent to
-/// the state task as [`StateCommand::SetVolume`].
+/// with the state task, which polls it, and with the render thread, which
+/// reads it to drive head motion). **The callback performs no channel sends,
+/// no allocation on the common paths, and takes no locks** — an unbounded-mpsc
+/// send would allocate and lock on the realtime thread.
 ///
 /// `restart` is signalled when the stream's error callback fires, so the caller
 /// (see [`run_capture_loop`]) can drop the stream and re-establish capture.
@@ -226,7 +228,6 @@ pub fn start(
     audio: &AudioSettings,
     envelope: EnvelopeControl,
     volume: Arc<AtomicU32>,
-    cmd_tx: UnboundedSender<StateCommand>,
     restart: SyncSender<()>,
     sample_sink: Option<SampleRing>,
     effective_rate: EffectiveRate,
@@ -264,7 +265,6 @@ pub fn start(
     let build = |cfg: StreamConfig| {
         let smoothed = smoothed.clone();
         let envelope = envelope.clone();
-        let cmd_tx = cmd_tx.clone();
         let restart = restart.clone();
         let sample_sink = sample_sink.clone();
         let effective_rate = effective_rate.clone();
@@ -282,6 +282,11 @@ pub fn start(
         let mut producer = sample_sink
             .as_ref()
             .map(|rb| ringbuf::Prod::new(rb.clone()));
+        // Reusable downmix scratch for non-mono-f32 buffers (e.g. stereo
+        // loopback monitors): sized for the negotiated buffer so the common
+        // case never allocates inside the callback.
+        let mut scratch =
+            Vec::with_capacity(preferred as usize * channels.max(1));
         device.build_input_stream_raw(
             &cfg,
             fmt,
@@ -296,7 +301,13 @@ pub fn start(
                     effective_rate.store(rate, Ordering::Relaxed);
                     // Feed raw samples to the viseme classifier (if enabled).
                     if let Some(p) = producer.as_mut() {
-                        push_samples(p, data.bytes(), fmt, channels);
+                        push_samples(
+                            p,
+                            data.bytes(),
+                            fmt,
+                            channels,
+                            &mut scratch,
+                        );
                     }
                     let raw = compute_rms(data.bytes(), fmt);
                     let prev = f32::from_bits(smoothed.load(Ordering::Relaxed));
@@ -313,7 +324,6 @@ pub fn start(
                     let coef = (-dt / (tau_ms.max(0.1) / 1000.0)).exp();
                     let next = coef * prev + (1.0 - coef) * raw;
                     smoothed.store(next.to_bits(), Ordering::Relaxed);
-                    let _ = cmd_tx.send(StateCommand::SetVolume(next));
                 }));
             },
             err_cb,
@@ -348,7 +358,6 @@ pub fn run_capture_loop(
     audio: AudioSettings,
     envelope: EnvelopeControl,
     volume: Arc<AtomicU32>,
-    cmd_tx: UnboundedSender<StateCommand>,
     sample_sink: Option<SampleRing>,
     effective_rate: EffectiveRate,
     stop: Arc<AtomicBool>,
@@ -369,7 +378,6 @@ pub fn run_capture_loop(
             &audio,
             envelope.clone(),
             volume.clone(),
-            cmd_tx.clone(),
             restart_tx,
             sample_sink.clone(),
             effective_rate.clone(),
@@ -484,14 +492,16 @@ fn compute_rms(bytes: &[u8], format: SampleFormat) -> f32 {
 /// and downmixed to mono by averaging interleaved channels - the classifier's
 /// features are mono, matching training) into the viseme classifier's ring
 /// buffer. The common mono-f32 path is allocation-free (`push_slice`); other
-/// formats/channel-counts convert through a small scratch Vec. Both push paths
-/// are lock-free and drop samples when the buffer is full (never blocks the
-/// realtime callback).
+/// formats/channel-counts convert through the caller-provided reusable
+/// `scratch` (pre-sized for the negotiated buffer, so steady-state operation
+/// never allocates on the realtime thread). Both push paths are lock-free and
+/// drop samples when the buffer is full (never blocks the realtime callback).
 fn push_samples<P: ringbuf::traits::Producer<Item = f32>>(
     producer: &mut P,
     bytes: &[u8],
     fmt: SampleFormat,
     channels: usize,
+    scratch: &mut Vec<f32>,
 ) {
     let ch = channels.max(1);
     // Fast path: mono f32, the negotiated common case.
@@ -499,43 +509,46 @@ fn push_samples<P: ringbuf::traits::Producer<Item = f32>>(
         producer.push_slice(as_f32(bytes));
         return;
     }
-    let samples: Vec<f32> = match fmt {
-        SampleFormat::F32 => as_f32(bytes).to_vec(),
-        SampleFormat::F64 => as_f64(bytes).iter().map(|&s| s as f32).collect(),
+    scratch.clear();
+    match fmt {
+        SampleFormat::F32 => scratch.extend_from_slice(as_f32(bytes)),
+        SampleFormat::F64 => {
+            scratch.extend(as_f64(bytes).iter().map(|&s| s as f32))
+        }
         SampleFormat::I16 => {
-            as_i16(bytes).iter().map(|&s| s as f32 / 32_768.0).collect()
+            scratch.extend(as_i16(bytes).iter().map(|&s| s as f32 / 32_768.0))
         }
-        SampleFormat::U16 => as_u16(bytes)
-            .iter()
-            .map(|&s| (s as f32 - 32_768.0) / 32_768.0)
-            .collect(),
-        SampleFormat::I32 => as_i32(bytes)
-            .iter()
-            .map(|&s| s as f32 / 2_147_483_648.0)
-            .collect(),
-        SampleFormat::U32 => as_u32(bytes)
-            .iter()
-            .map(|&s| (s as f32 - 2_147_483_648.0) / 2_147_483_648.0)
-            .collect(),
+        SampleFormat::U16 => scratch.extend(
+            as_u16(bytes)
+                .iter()
+                .map(|&s| (s as f32 - 32_768.0) / 32_768.0),
+        ),
+        SampleFormat::I32 => scratch
+            .extend(as_i32(bytes).iter().map(|&s| s as f32 / 2_147_483_648.0)),
+        SampleFormat::U32 => scratch.extend(
+            as_u32(bytes)
+                .iter()
+                .map(|&s| (s as f32 - 2_147_483_648.0) / 2_147_483_648.0),
+        ),
         SampleFormat::I8 => {
-            as_i8(bytes).iter().map(|&s| s as f32 / 128.0).collect()
+            scratch.extend(as_i8(bytes).iter().map(|&s| s as f32 / 128.0))
         }
-        SampleFormat::U8 => as_u8(bytes)
-            .iter()
-            .map(|&s| (s as f32 - 128.0) / 128.0)
-            .collect(),
+        SampleFormat::U8 => scratch
+            .extend(as_u8(bytes).iter().map(|&s| (s as f32 - 128.0) / 128.0)),
         _ => return,
-    };
-    let mono: Vec<f32> = if ch == 1 {
-        samples
-    } else {
-        samples
-            .chunks(ch)
-            .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
-            .collect()
-    };
-    if !mono.is_empty() {
-        producer.push_slice(&mono);
+    }
+    if ch > 1 {
+        // In-place downmix: frame k of `frames` averages input frames.
+        let frames = scratch.len() / ch;
+        for f in 0..frames {
+            let frame = &scratch[f * ch..(f + 1) * ch];
+            let avg = frame.iter().sum::<f32>() / ch as f32;
+            scratch[f] = avg;
+        }
+        scratch.truncate(frames);
+    }
+    if !scratch.is_empty() {
+        producer.push_slice(scratch);
     }
 }
 

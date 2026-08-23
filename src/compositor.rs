@@ -143,8 +143,8 @@ fn d_max_int() -> f32 {
 }
 
 pub struct Compositor {
-    width: u32,
-    height: u32,
+    pub width: u32,
+    pub height: u32,
     base_composited: Vec<u8>,
     layers: HashMap<String, Layer>,
     catalog: Arc<AssetCatalog>,
@@ -262,16 +262,9 @@ impl Compositor {
         &self.anim_config
     }
 
-    /// Composite the avatar for the current state. Copies the pre-composited
-    /// base then overlays the eye/mouth/anim layers. Each overlay is cropped to
-    /// its precomputed opaque bounding box, so a sparse layer (a small worm
-    /// sprite on a 2048² canvas) blends only its occupied pixels.
-    /// `viseme`, when set (viseme mode), overrides the level mouth frame with
-    /// the classified viseme shape; it falls back to `mouth` otherwise.
-    /// `show_idle` composites the idle resting overlay (`anim/smile/`) on top of
-    /// everything else — the character's "resting face" shown after silence.
-    /// `offset` (px) translates the whole avatar (head motion); `(0, 0)` takes a
-    /// straight-copy fast path.
+    /// Composite the avatar for the current state (allocating form — see
+    /// [`Compositor::render_into`] for the buffer-reusing form used by the
+    /// render thread).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
@@ -283,14 +276,55 @@ impl Compositor {
         show_idle: bool,
         offset: (i32, i32),
     ) -> Frame {
-        let (dx, dy) = offset;
         let mut rgba = Vec::with_capacity(self.base_composited.len());
+        self.render_into(
+            &mut rgba,
+            emotion,
+            mouth,
+            viseme,
+            eyes,
+            anim_frames,
+            show_idle,
+            offset,
+        );
+        Frame {
+            width: self.width,
+            height: self.height,
+            rgba,
+        }
+    }
+
+    /// Composite the avatar into the caller-owned `rgba` buffer (reused
+    /// across calls — only grows on the first call). Copies the
+    /// pre-composited base then overlays the eye/mouth/anim layers. Each
+    /// overlay is cropped to its precomputed opaque bounding box, so a sparse
+    /// layer (a small worm sprite on a 2048² canvas) blends only its occupied
+    /// pixels. `viseme`, when set (viseme mode), overrides the level mouth
+    /// frame with the classified viseme shape; it falls back to `mouth`
+    /// otherwise. `show_idle` composites the idle resting overlay
+    /// (`anim/smile/`) on top of everything else — the character's "resting
+    /// face" shown after silence. `offset` (px) translates the whole avatar
+    /// (head motion); `(0, 0)` takes a straight-copy fast path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_into(
+        &self,
+        rgba: &mut Vec<u8>,
+        emotion: Option<&str>,
+        mouth: MouthState,
+        viseme: Option<Viseme>,
+        eyes: EyeState,
+        anim_frames: &[usize],
+        show_idle: bool,
+        offset: (i32, i32),
+    ) {
+        let (dx, dy) = offset;
+        rgba.clear();
         if dx == 0 && dy == 0 {
             rgba.extend_from_slice(&self.base_composited);
         } else {
             rgba.resize(self.base_composited.len(), 0);
             blit_offset(
-                &mut rgba,
+                rgba,
                 &self.base_composited,
                 self.width as i32,
                 self.height as i32,
@@ -300,30 +334,25 @@ impl Compositor {
         }
         if let Some(url) = self.catalog.eyes_frame(emotion, eyes) {
             if let Some(layer) = self.layers.get(rel_of(&url)) {
-                overlay_bbox(&mut rgba, layer, self.width, self.height, dx, dy);
+                overlay_bbox(rgba, layer, self.width, self.height, dx, dy);
             }
         }
         let mouth_url = self.catalog.effective_mouth_frame(mouth, viseme);
         if let Some(url) = mouth_url {
             if let Some(layer) = self.layers.get(rel_of(&url)) {
-                overlay_bbox(&mut rgba, layer, self.width, self.height, dx, dy);
+                overlay_bbox(rgba, layer, self.width, self.height, dx, dy);
             }
         }
         for (i, inst) in self.anim_instances.iter().enumerate() {
             let f = anim_frames.get(i).copied().unwrap_or(0);
             if let Some(layer) = inst.frames.get(f) {
-                overlay_bbox(&mut rgba, layer, self.width, self.height, dx, dy);
+                overlay_bbox(rgba, layer, self.width, self.height, dx, dy);
             }
         }
         if show_idle {
             if let Some(layer) = &self.idle_layer {
-                overlay_bbox(&mut rgba, layer, self.width, self.height, dx, dy);
+                overlay_bbox(rgba, layer, self.width, self.height, dx, dy);
             }
-        }
-        Frame {
-            width: self.width,
-            height: self.height,
-            rgba,
         }
     }
 }
@@ -354,7 +383,10 @@ fn blit_offset(dst: &mut [u8], src: &[u8], w: i32, h: i32, dx: i32, dy: i32) {
 /// Alpha-over `layer` onto `bottom` (flat RGBA), restricted to the layer's
 /// opaque bounding box, translated by `(dx, dy)`. Fully-transparent source
 /// pixels are skipped and opaque ones are fast-pathed; semi-transparent ones
-/// get the exact `/255` blend.
+/// get the exact `/255` blend — including the destination alpha, so a
+/// semi-transparent art pixel over the transparent letterbox region
+/// composites correctly instead of leaving a dark halo (bottom RGB is 0
+/// there, which the old "keep alpha at 255" blend treated as black).
 fn overlay_bbox(
     bottom: &mut [u8],
     layer: &Layer,
@@ -394,15 +426,22 @@ fn overlay_bbox(
             } else {
                 let inv = 255 - a;
                 let div = |sum: u32| (sum + (sum >> 8) + 1) >> 8;
-                bottom[bi] =
-                    div(a * top[si] as u32 + inv * bottom[bi] as u32) as u8;
-                bottom[bi + 1] =
-                    div(a * top[si + 1] as u32 + inv * bottom[bi + 1] as u32)
-                        as u8;
-                bottom[bi + 2] =
-                    div(a * top[si + 2] as u32 + inv * bottom[bi + 2] as u32)
-                        as u8;
-                bottom[bi + 3] = 255;
+                // Effective weight of the destination colour after its own
+                // alpha (a fully-transparent bottom contributes nothing).
+                let ba = bottom[bi + 3] as u32;
+                let w_bottom = div(inv * ba);
+                let out_a = a + w_bottom;
+                if out_a == 0 {
+                    continue; // both transparent; nothing to blend
+                }
+                // Un-premultiply the weighted colour sum: out_c =
+                // (a·top + w_bottom·bottom) / out_a, rounded.
+                for c in 0..3 {
+                    let sum = a * top[si + c] as u32
+                        + w_bottom * bottom[bi + c] as u32;
+                    bottom[bi + c] = ((sum + out_a / 2) / out_a).min(255) as u8;
+                }
+                bottom[bi + 3] = out_a.min(255) as u8;
             }
         }
     }
@@ -571,6 +610,7 @@ fn load_anim(
             );
         }
         let dir = root.join("anim").join(&def.name);
+        let mut decoded = 0usize;
         for n in 1..=def.instances {
             let mut frames = Vec::new();
             for f in 1..=def.frames {
@@ -590,17 +630,31 @@ fn load_anim(
             }
             if !frames.is_empty() {
                 instances.push(AnimInstance { frames });
+                decoded += 1;
             }
         }
+        if decoded != def.instances {
+            warn!(
+                group = %def.name,
+                declared = def.instances,
+                decoded,
+                "animation group decoded fewer instances than declared; \
+                 scheduling only the decoded ones (indices must stay in \
+                 lockstep with the decoded instances)"
+            );
+        }
+        // Schedule exactly the decoded instances: the state scheduler assigns
+        // anim-frame indices per config entry, and render iterates the decoded
+        // instances — a mismatch would silently shift every later sprite.
         configs.push(AnimSchedulerConfig {
-            instances: def.instances,
+            instances: decoded,
             frames: def.frames,
             min_interval: def.min_interval,
             max_interval: def.max_interval,
         });
         info!(
             group = %def.name,
-            instances = def.instances,
+            instances = decoded,
             frames = def.frames,
             "loaded animation group"
         );
