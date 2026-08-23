@@ -33,6 +33,105 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The mouth driver: `Levels` maps smoothed RMS volume onto the four mouth
+/// aperture levels (the original behaviour); `Visemes` uses a sound-recognition
+/// classifier to pick one of [`Viseme`]'s mouth shapes.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum MouthMode {
+    #[default]
+    Levels,
+    Visemes,
+}
+
+/// A viseme mouth shape — the "baldie" sound-recognition mouth set, one frame
+/// per distinct articulatory gesture. Ordered so `as_str` matches the on-disk
+/// filename stems (`visemes/<name>.png`). The resting/silence mouth is a
+/// separate non-classifier asset (`visemes/closed.png`).
+///
+/// Class order (index 0..8) — must match `training/phonemes.py` and the ONNX
+/// model's output:
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Viseme {
+    /// Wide vertical jaw drop — AA/AH/AE/AY/AW (hot, bat, car, bye).
+    #[serde(rename = "aa_ah")]
+    AaAh,
+    /// Wide lateral grin, exposed teeth — IY/IH/EY (see, bit, say).
+    #[serde(rename = "ee_ih")]
+    EeIh,
+    /// Medium circular open O — AO/OW/OY (boat, toy, thought).
+    #[serde(rename = "oh_ou")]
+    OhOu,
+    /// Pursed tight circular tunnel — UW/UH/W (you, shoot, wolf).
+    #[serde(rename = "oo_w")]
+    OoW,
+    /// Tight closed / puckered lips — M/B/P (mom, pop, bat).
+    Mbp,
+    /// Top teeth visible on lower lip — F/V (five, voice).
+    Fv,
+    /// Clenched teeth / slight grin — S/Z/SH/ZH/CH/JH (see, cheese, judge).
+    #[serde(rename = "s_z")]
+    Sz,
+    /// Teeth parted, tongue tapping ridge — D/T/N/K/G/NG (dog, top, no, kick).
+    #[serde(rename = "d_t_n")]
+    DTn,
+    /// Jaw open, visible curved tongue — L/R/ER (look, red, bird).
+    #[serde(rename = "l_r")]
+    LR,
+}
+
+impl Viseme {
+    /// Every viseme, in canonical (filename) order.
+    pub const ALL: [Viseme; 9] = [
+        Viseme::AaAh,
+        Viseme::EeIh,
+        Viseme::OhOu,
+        Viseme::OoW,
+        Viseme::Mbp,
+        Viseme::Fv,
+        Viseme::Sz,
+        Viseme::DTn,
+        Viseme::LR,
+    ];
+
+    /// Lowercase name, matching the serde + OSC representations and the
+    /// `visemes/<name>.png` filename stem.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Viseme::AaAh => "aa_ah",
+            Viseme::EeIh => "ee_ih",
+            Viseme::OhOu => "oh_ou",
+            Viseme::OoW => "oo_w",
+            Viseme::Mbp => "mbp",
+            Viseme::Fv => "fv",
+            Viseme::Sz => "s_z",
+            Viseme::DTn => "d_t_n",
+            Viseme::LR => "l_r",
+        }
+    }
+
+    /// Case-insensitive parse, tolerant of the JSON-serialized form. Accepts
+    /// both underscore and hyphen spellings (`d_t_n` / `d-t-n`).
+    pub fn from_str_ci(s: &str) -> Option<Self> {
+        let norm = s.to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "aa_ah" | "aaah" => Some(Viseme::AaAh),
+            "ee_ih" | "eeih" => Some(Viseme::EeIh),
+            "oh_ou" | "ohou" => Some(Viseme::OhOu),
+            "oo_w" | "oow" => Some(Viseme::OoW),
+            "mbp" => Some(Viseme::Mbp),
+            "fv" => Some(Viseme::Fv),
+            "s_z" | "sz" => Some(Viseme::Sz),
+            "d_t_n" | "dtn" => Some(Viseme::DTn),
+            "l_r" | "lr" => Some(Viseme::LR),
+            _ => None,
+        }
+    }
+}
+
 /// The four mouth-aperture levels, ordered from resting to fully open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -228,6 +327,11 @@ pub struct LayerCatalog {
     pub mouths: MouthLayers,
     pub default_eyes: EyeLayers,
     pub emotions: BTreeMap<String, EyeLayers>,
+    /// Viseme mouth shapes (`visemes/<name>.png`), keyed by viseme name. Only
+    /// populated for characters that ship the sound-recognition mouth set; used
+    /// when `[mouth].mode = "visemes"`.
+    #[serde(default)]
+    pub visemes: BTreeMap<String, String>,
 }
 
 /// Avatar-state observation messages, posted on the library's `broadcast`
@@ -255,6 +359,9 @@ pub enum ServerMessage {
         mouth_frame: String,
         default_emotion: String,
         idle_smile: bool,
+        /// The active viseme mouth shape, when `[mouth].mode = "visemes"` and a
+        /// shape has been classified (silence yields `None`, i.e. rest/puh).
+        viseme: Option<Viseme>,
     },
     /// Posted when the mouth-level configuration changes, so subscribers stay
     /// in sync.
@@ -281,6 +388,7 @@ mod tests {
             mouth_frame: "/frames/mouths/open.png".into(),
             default_emotion: "default".into(),
             idle_smile: true,
+            viseme: Some(Viseme::Mbp),
         };
         let s = serde_json::to_string(&msg).unwrap();
         let back: ServerMessage = serde_json::from_str(&s).unwrap();
@@ -317,6 +425,16 @@ mod tests {
             MouthState::from_str_ci("PARTIAL"),
             Some(MouthState::Partial)
         );
+    }
+
+    #[test]
+    fn viseme_serializes_lowercase_and_parses_ci() {
+        assert_eq!(serde_json::to_string(&Viseme::LR).unwrap(), r#""l_r""#);
+        assert_eq!(serde_json::to_string(&Viseme::DTn).unwrap(), r#""d_t_n""#);
+        assert_eq!(Viseme::from_str_ci("mbp"), Some(Viseme::Mbp));
+        assert_eq!(Viseme::from_str_ci("D-T-N"), Some(Viseme::DTn));
+        assert_eq!(Viseme::from_str_ci("bogus"), None);
+        assert_eq!(Viseme::ALL.len(), 9);
     }
 
     #[test]

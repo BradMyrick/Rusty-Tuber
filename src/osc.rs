@@ -26,7 +26,7 @@
 use crate::assets::AssetCatalog;
 use crate::config::OscSettings;
 use crate::control::emotion_warning;
-use crate::protocol::{EyeState, MouthState, ServerMessage};
+use crate::protocol::{EyeState, MouthState, ServerMessage, Viseme};
 use crate::state::StateCommand;
 use rosc::{OscMessage, OscPacket, OscType};
 use std::net::SocketAddr;
@@ -59,6 +59,12 @@ pub fn map_message(msg: &OscMessage) -> Option<StateCommand> {
             .and_then(mouth)
             .map(StateCommand::SetMouthOverride),
         "/mouth/auto" => Some(StateCommand::ClearMouthOverride),
+        "/viseme" => msg
+            .args
+            .first()
+            .and_then(viseme)
+            .map(StateCommand::SetVisemeOverride),
+        "/viseme/auto" => Some(StateCommand::ClearMouthOverride),
         "/eyes" => msg
             .args
             .first()
@@ -91,6 +97,16 @@ fn mouth(t: &OscType) -> Option<MouthState> {
     }
 }
 
+/// Accept a viseme shape by string name (e.g. "s_z"), or by its index in
+/// [`Viseme::ALL`] (0=aa_ah … 8=l_r).
+fn viseme(t: &OscType) -> Option<Viseme> {
+    match t {
+        OscType::String(s) => Viseme::from_str_ci(s),
+        OscType::Int(n) => Viseme::ALL.get(*n as usize).copied(),
+        _ => None,
+    }
+}
+
 /// Accept an eye state as a string name or an int 0=open/1=closed.
 fn eyes(t: &OscType) -> Option<EyeState> {
     match t {
@@ -114,6 +130,8 @@ pub async fn spawn_server(
     cmd_tx: mpsc::UnboundedSender<StateCommand>,
     catalog: Arc<AssetCatalog>,
     cfg: OscSettings,
+    reload: std::sync::Arc<tokio::sync::Notify>,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> Option<SocketAddr> {
     let listen_addr: SocketAddr = match cfg.listen_addr.parse() {
         Ok(a) => a,
@@ -135,13 +153,22 @@ pub async fn spawn_server(
     }
     tokio::spawn(async move {
         let mut buf = vec![0u8; MAX_DATAGRAM];
+        let mut stop = stop;
         loop {
-            let (n, _peer) = match socket.recv_from(&mut buf).await {
-                Ok(r) => r,
-                Err(e) => {
-                    debug!(error = %e, "OSC recv error");
+            let (n, _peer) = tokio::select! {
+                _ = stop.changed() => {
+                    if *stop.borrow() {
+                        return; // core teardown → release the port
+                    }
                     continue;
                 }
+                r = socket.recv_from(&mut buf) => match r {
+                    Ok(r) => r,
+                    Err(e) => {
+                        debug!(error = %e, "OSC recv error");
+                        continue;
+                    }
+                },
             };
             let packet = match rosc::decoder::decode_udp(&buf[..n]) {
                 Ok((_, p)) => p,
@@ -152,6 +179,12 @@ pub async fn spawn_server(
             };
             match packet {
                 OscPacket::Message(m) => {
+                    // Supervisor-level action: rebuild the pipeline from disk.
+                    if m.addr == "/reload" {
+                        info!("OSC /reload: rebuilding pipeline");
+                        reload.notify_waiters();
+                        continue;
+                    }
                     let Some(cmd) = map_message(&m) else {
                         debug!(addr = %m.addr, "unrecognized OSC address");
                         continue;
@@ -196,6 +229,7 @@ pub fn spawn_client(
                     eyes,
                     volume,
                     idle_smile,
+                    viseme,
                     ..
                 }) => {
                     let msg = OscMessage {
@@ -206,6 +240,11 @@ pub fn spawn_client(
                             OscType::String(eyes.as_str().to_string()),
                             OscType::Float(volume),
                             OscType::Bool(idle_smile),
+                            OscType::String(
+                                viseme
+                                    .map(|v| v.as_str().to_string())
+                                    .unwrap_or_default(),
+                            ),
                         ],
                     };
                     let bytes =
@@ -279,6 +318,24 @@ mod tests {
     }
 
     #[test]
+    fn maps_viseme_by_string_and_int() {
+        assert_eq!(
+            map_message(&msg("/viseme", vec![OscType::String("s_z".into())])),
+            Some(StateCommand::SetVisemeOverride(Viseme::Sz))
+        );
+        assert_eq!(
+            map_message(&msg("/viseme", vec![OscType::Int(8)])),
+            Some(StateCommand::SetVisemeOverride(Viseme::LR))
+        );
+        assert_eq!(
+            map_message(&msg("/viseme/auto", vec![])),
+            Some(StateCommand::ClearMouthOverride)
+        );
+        // out-of-range int → no command
+        assert_eq!(map_message(&msg("/viseme", vec![OscType::Int(9)])), None);
+    }
+
+    #[test]
     fn maps_eyes_by_string_and_int() {
         assert_eq!(
             map_message(&msg("/eyes", vec![OscType::String("closed".into())])),
@@ -317,9 +374,15 @@ mod tests {
             listen_addr: "127.0.0.1:0".to_string(),
             send_addr: String::new(),
         };
-        let bound = spawn_server(cmd_tx, catalog, cfg)
-            .await
-            .expect("server bound");
+        let bound = spawn_server(
+            cmd_tx,
+            catalog,
+            cfg,
+            Arc::new(tokio::sync::Notify::new()),
+            tokio::sync::watch::channel(false).1,
+        )
+        .await
+        .expect("server bound");
 
         let msg = OscMessage {
             addr: "/mouth".to_string(),
@@ -360,6 +423,7 @@ mod tests {
             mouth_frame: "/frames/mouths/open.png".into(),
             default_emotion: String::new(),
             idle_smile: true,
+            viseme: Some(Viseme::Sz),
         });
 
         let mut buf = vec![0u8; 512];
@@ -384,6 +448,7 @@ mod tests {
                 OscType::String("closed".into()),
                 OscType::Float(0.42),
                 OscType::Bool(true),
+                OscType::String("s_z".into()),
             ]
         );
     }

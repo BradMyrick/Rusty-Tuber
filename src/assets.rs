@@ -31,7 +31,7 @@
 //! none present, the avatar is just base + default eyes + mic mouth.
 
 use crate::protocol::{
-    EyeLayers, EyeState, LayerCatalog, MouthLayers, MouthState,
+    EyeLayers, EyeState, LayerCatalog, MouthLayers, MouthState, Viseme,
 };
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
@@ -46,6 +46,13 @@ pub const FRAMES_URL_PREFIX: &str = "/frames";
 /// Mouth level names ordered from resting to fully open.
 const MOUTH_NAMES: [&str; 4] = ["closed", "partial", "medium", "open"];
 
+/// The dedicated resting/silence mouth in a viseme set (`visemes/sil.png`;
+/// `closed.png` is accepted as a legacy alias). Shown at silence in viseme
+/// mode; falls back to the `mbp` viseme when absent.
+const REST_VISEME_NAME: &str = "sil";
+/// Legacy alias for [`REST_VISEME_NAME`] (pre-`sil` characters).
+const REST_VISEME_ALIAS: &str = "closed";
+
 /// The on-disk layered asset catalog.
 #[derive(Debug, Clone)]
 pub struct AssetCatalog(pub LayerCatalog);
@@ -55,6 +62,7 @@ impl AssetCatalog {
     pub fn load(asset_root: &Path) -> Result<Self> {
         let base = load_base(asset_root)?;
         let mouths = load_mouths(asset_root)?;
+        let visemes = load_visemes(asset_root);
         let default_eyes =
             load_eye_set(asset_root, &asset_root.join("eyes"), "default eyes");
         let emotions = load_emotions(asset_root)?;
@@ -63,11 +71,21 @@ impl AssetCatalog {
         if default_eyes.open.is_none() {
             warn!("no eyes/ folder — blink will be a no-op");
         }
-        // `closed` + `open` are mandatory anchors; `partial`/`medium` optional.
-        if mouths.closed.is_none() || mouths.open.is_none() {
+        // `closed` + `open` are mandatory anchors for the levels mouth set —
+        // unless the character ships a `visemes/` set (viseme mode needs no
+        // level mouths; its resting shape is `mbp`).
+        let has_visemes = !visemes.is_empty();
+        if !has_visemes && (mouths.closed.is_none() || mouths.open.is_none()) {
             bail!(
-                "mouths/closed.png and mouths/open.png are required under {}",
+                "mouths/closed.png and mouths/open.png are required under {} \
+                 (or provide a visemes/*.png set for viseme mode)",
                 asset_root.display()
+            );
+        }
+        if has_visemes && mouths.closed.is_none() && mouths.open.is_none() {
+            warn!(
+                "no mouths/ level set found; this character uses visemes/ only \
+                 (set [mouth].mode = \"visemes\")"
             );
         }
 
@@ -76,6 +94,7 @@ impl AssetCatalog {
             mouths,
             default_eyes,
             emotions,
+            visemes,
         }))
     }
 
@@ -99,6 +118,41 @@ impl AssetCatalog {
     pub fn mouth_frame(&self, mouth: MouthState) -> Option<String> {
         nearest_mouth(&self.0.mouths, mouth)
             .map(|rel| format!("{FRAMES_URL_PREFIX}/{rel}"))
+    }
+
+    /// Resolve the `/frames/...` path for a viseme mouth shape, or `None` if
+    /// the catalog has no viseme art for it.
+    pub fn viseme_frame(&self, viseme: Viseme) -> Option<String> {
+        self.0
+            .visemes
+            .get(viseme.as_str())
+            .map(|rel| format!("{FRAMES_URL_PREFIX}/{rel}"))
+    }
+
+    /// Resolve the resting/silence mouth of a viseme-only character: the
+    /// dedicated `visemes/sil.png` (or legacy `closed.png`) if present, else
+    /// the `mbp` viseme (the tight-closed shape).
+    pub fn rest_viseme_frame(&self) -> Option<String> {
+        self.0
+            .visemes
+            .get(REST_VISEME_NAME)
+            .map(|rel| format!("{FRAMES_URL_PREFIX}/{rel}"))
+            .or_else(|| self.viseme_frame(Viseme::Mbp))
+    }
+
+    /// Resolve the effective mouth frame for a state: a classified viseme wins,
+    /// else the nearest level mouth, else the resting viseme (`visemes/closed.png`
+    /// or `mbp`). Kept consistent between the state task's reported `mouth_frame`
+    /// and the compositor's rendered layer.
+    pub fn effective_mouth_frame(
+        &self,
+        mouth: MouthState,
+        viseme: Option<Viseme>,
+    ) -> Option<String> {
+        viseme
+            .and_then(|v| self.viseme_frame(v))
+            .or_else(|| self.mouth_frame(mouth))
+            .or_else(|| self.rest_viseme_frame())
     }
 
     /// Resolve the `/frames/...` path for the current eye state, honouring the
@@ -168,6 +222,40 @@ fn load_mouths(root: &Path) -> Result<MouthLayers> {
         }
     }
     Ok(layers)
+}
+
+/// Load the sound-recognition viseme mouth set from `visemes/*.png`.
+///
+/// Unlike the four level mouths, this is entirely optional — it only applies to
+/// characters that ship viseme art (e.g. `baldie`). Every `*.png` whose stem
+/// parses as a [`Viseme`], plus the dedicated `sil` resting mouth (legacy
+/// `closed` alias accepted), is recorded; unknown files are ignored. Missing
+/// art is fine (the viseme resolver falls back per-shape, and `sil` falls
+/// back to `mbp`).
+fn load_visemes(root: &Path) -> BTreeMap<String, String> {
+    let dir = root.join("visemes");
+    let mut visemes = BTreeMap::new();
+    if let Some(entries) = read_dir_sorted(&dir).unwrap_or_default() {
+        for path in entries {
+            if path.is_dir() {
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("png") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let key = stem.to_ascii_lowercase();
+            if Viseme::from_str_ci(&key).is_some()
+                || key == REST_VISEME_NAME
+                || key == REST_VISEME_ALIAS
+            {
+                visemes.insert(key, rel_from(root, &path));
+            }
+        }
+    }
+    visemes
 }
 
 /// Load the default eyes from `eyes/open.png` / `eyes/closed.png`, and every
@@ -360,6 +448,34 @@ mod tests {
     }
 
     #[test]
+    fn loads_viseme_mouth_set() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        touch(root.join("base/body.png"));
+        touch(root.join("mouths/closed.png"));
+        touch(root.join("mouths/open.png"));
+        touch(root.join("eyes/open.png"));
+        for v in [
+            "aa_ah", "ee_ih", "oh_ou", "oo_w", "mbp", "fv", "s_z", "d_t_n",
+            "l_r",
+        ] {
+            touch(root.join(format!("visemes/{v}.png")));
+        }
+        // An unrelated PNG is ignored.
+        touch(root.join("visemes/bogus.png"));
+        let cat = AssetCatalog::load(&root).unwrap();
+        assert_eq!(cat.catalog().visemes.len(), 9);
+        assert_eq!(
+            cat.viseme_frame(Viseme::Sz).unwrap(),
+            "/frames/visemes/s_z.png"
+        );
+        assert_eq!(
+            cat.viseme_frame(Viseme::LR).unwrap(),
+            "/frames/visemes/l_r.png"
+        );
+    }
+
+    #[test]
     fn mouth_snaps_to_nearest_when_partial_set() {
         let d = tempfile::tempdir().unwrap();
         let root = make_minimal_root(&d);
@@ -415,6 +531,56 @@ mod tests {
         // no eyes/ folder — should succeed (eyes optional)
         let cat = AssetCatalog::load(&root).unwrap();
         assert!(cat.catalog().default_eyes.open.is_none());
+    }
+
+    #[test]
+    fn viseme_only_character_rests_on_closed() {
+        // A viseme-only character (like baldie) has no mouths/ level set.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        touch(root.join("base/body.png"));
+        touch(root.join("eyes/open.png"));
+        for v in [
+            "sil", "aa_ah", "ee_ih", "oh_ou", "oo_w", "mbp", "fv", "s_z",
+            "d_t_n", "l_r",
+        ] {
+            touch(root.join(format!("visemes/{v}.png")));
+        }
+        let cat = AssetCatalog::load(&root).unwrap();
+        // 9 visemes + the dedicated resting `sil` mouth.
+        assert_eq!(cat.catalog().visemes.len(), 10);
+        // No classification + no level mouths → rests on the sil mouth.
+        assert_eq!(
+            cat.effective_mouth_frame(MouthState::Closed, None).unwrap(),
+            "/frames/visemes/sil.png"
+        );
+        assert_eq!(cat.rest_viseme_frame().unwrap(), "/frames/visemes/sil.png");
+        // A classified viseme wins.
+        assert_eq!(
+            cat.effective_mouth_frame(MouthState::Closed, Some(Viseme::Fv))
+                .unwrap(),
+            "/frames/visemes/fv.png"
+        );
+    }
+
+    #[test]
+    fn viseme_only_character_rests_on_mbp_without_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        touch(root.join("base/body.png"));
+        touch(root.join("eyes/open.png"));
+        for v in [
+            "aa_ah", "ee_ih", "oh_ou", "oo_w", "mbp", "fv", "s_z", "d_t_n",
+            "l_r",
+        ] {
+            touch(root.join(format!("visemes/{v}.png")));
+        }
+        let cat = AssetCatalog::load(&root).unwrap();
+        // No `closed.png` → the mbp viseme is the fallback resting mouth.
+        assert_eq!(
+            cat.effective_mouth_frame(MouthState::Closed, None).unwrap(),
+            "/frames/visemes/mbp.png"
+        );
     }
 
     #[test]

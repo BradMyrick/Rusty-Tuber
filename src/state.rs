@@ -22,7 +22,8 @@ use crate::audio::EnvelopeControl;
 use crate::compositor::{Compositor, Frame};
 use crate::config::{BlinkSettings, MotionSettings};
 use crate::protocol::{
-    EnvelopeConfig, EyeState, MouthConfig, MouthState, ServerMessage,
+    EnvelopeConfig, EyeState, MouthConfig, MouthMode, MouthState,
+    ServerMessage, Viseme,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -39,6 +40,9 @@ use tracing::{debug, trace};
 pub struct RenderRequest {
     pub emotion: Option<String>,
     pub mouth: MouthState,
+    /// Active viseme mouth shape (viseme mode). `None` in levels mode or at
+    /// silence/rest.
+    pub viseme: Option<Viseme>,
     pub eyes: EyeState,
     pub anim_frames: Vec<usize>,
     /// True while the idle resting overlay (`anim/smile/`) should be composited.
@@ -135,6 +139,7 @@ pub fn spawn_renderer(
                     let frame = compositor.render(
                         req.emotion.as_deref(),
                         req.mouth,
+                        req.viseme,
                         req.eyes,
                         &req.anim_frames,
                         req.idle,
@@ -190,6 +195,10 @@ pub enum StateCommand {
     SetMouthOverride(MouthState),
     /// Client released a forced mouth shape.
     ClearMouthOverride,
+    /// Sound-recognition classified a viseme mouth shape. `None` = silence/rest.
+    SetViseme(Option<Viseme>),
+    /// Client forced a viseme mouth shape (disables the classifier until cleared).
+    SetVisemeOverride(Viseme),
     /// Client updated the mouth-level configuration (enabled + thresholds).
     SetMouthConfig(MouthConfig),
     /// Client updated the audio envelope (attack/release). Writes the shared
@@ -259,6 +268,7 @@ pub fn volume_to_mouth(v: f32, cfg: &MouthConfig) -> MouthState {
 pub fn spawn(
     catalog: Arc<AssetCatalog>,
     mouth_config: MouthConfig,
+    mouth_mode: MouthMode,
     envelope: EnvelopeControl,
     timers: HashMap<String, f32>,
     default_emotion: String,
@@ -273,13 +283,16 @@ pub fn spawn(
     let mut machine = StateMachine {
         catalog,
         mouth_config,
+        mouth_mode,
         envelope,
         timers,
         default_emotion: default_emotion.clone(),
         emotion_override: None,
         mouth_override: None,
+        viseme_override: None,
         eyes_override: None,
         mouth: MouthState::Closed,
+        viseme: None,
         eyes: EyeState::Open,
         volume: 0.0,
         active_token: 0,
@@ -289,6 +302,7 @@ pub fn spawn(
         render_version: 0,
         last_sent_emotion: default_emotion,
         last_sent_mouth: MouthState::Closed,
+        last_sent_viseme: None,
         last_sent_eyes: EyeState::Open,
         last_sent_idle: false,
         last_frame_keys: (String::new(), String::new(), 0, false),
@@ -320,13 +334,16 @@ pub fn spawn(
 struct StateMachine {
     catalog: Arc<AssetCatalog>,
     mouth_config: MouthConfig,
+    mouth_mode: MouthMode,
     envelope: EnvelopeControl,
     timers: HashMap<String, f32>,
     default_emotion: String,
     emotion_override: Option<String>,
     mouth_override: Option<MouthState>,
+    viseme_override: Option<Viseme>,
     eyes_override: Option<EyeState>,
     mouth: MouthState,
+    viseme: Option<Viseme>,
     eyes: EyeState,
     volume: f32,
     active_token: u64,
@@ -336,6 +353,7 @@ struct StateMachine {
     render_version: u64,
     last_sent_emotion: String,
     last_sent_mouth: MouthState,
+    last_sent_viseme: Option<Viseme>,
     last_sent_eyes: EyeState,
     last_sent_idle: bool,
     last_frame_keys: (String, String, u64, bool),
@@ -379,8 +397,28 @@ impl StateMachine {
         self.mouth_override.unwrap_or(self.mouth)
     }
 
+    /// The viseme shape to composite: a forced override wins, else the
+    /// classifier's latest classification (which is `None` at silence).
+    fn effective_viseme(&self) -> Option<Viseme> {
+        self.viseme_override.or(self.viseme)
+    }
+
     fn effective_eyes(&self) -> EyeState {
         self.eyes_override.unwrap_or(self.eyes)
+    }
+
+    /// Whether the avatar is currently "speaking": level mouth above rest in
+    /// levels mode, or a classified/forced viseme in viseme mode. Drives the
+    /// idle resting-overlay timer.
+    fn speaking(&self) -> bool {
+        match self.mouth_mode {
+            MouthMode::Levels => {
+                self.mouth.level() > self.resting_mouth().level()
+            }
+            MouthMode::Visemes => {
+                self.viseme.is_some() || self.viseme_override.is_some()
+            }
+        }
     }
 
     /// The currently-displayed eye layer path (for change detection).
@@ -415,7 +453,7 @@ impl StateMachine {
         if !self.has_idle_layer || self.idle_timeout_secs <= 0.0 {
             return;
         }
-        let speaking = self.mouth.level() > self.resting_mouth().level();
+        let speaking = self.speaking();
         if speaking {
             if self.idle_active {
                 self.idle_active = false;
@@ -458,10 +496,12 @@ impl StateMachine {
                 // we actually need to broadcast (~20 Hz / on visible change).
                 let now = Instant::now();
                 let mouth = self.effective_mouth();
+                let viseme = self.effective_viseme();
                 let eyes = self.effective_eyes();
                 let changed = self.effective_emotion()
                     != self.last_sent_emotion
                     || mouth != self.last_sent_mouth
+                    || viseme != self.last_sent_viseme
                     || eyes != self.last_sent_eyes
                     || self.idle_active != self.last_sent_idle;
                 if changed
@@ -469,7 +509,7 @@ impl StateMachine {
                         >= VOLUME_BROADCAST_INTERVAL
                 {
                     let emotion = self.effective_emotion().to_string();
-                    self.broadcast(&emotion, mouth, eyes, now);
+                    self.broadcast(&emotion, mouth, viseme, eyes, now);
                 }
             }
             StateCommand::TriggerEmotion(emotion) => {
@@ -513,6 +553,17 @@ impl StateMachine {
             }
             StateCommand::ClearMouthOverride => {
                 self.mouth_override = None;
+                self.viseme_override = None;
+                self.broadcast_now();
+            }
+            StateCommand::SetViseme(viseme) => {
+                self.viseme = viseme;
+                // Speech (or returning to silence) can flip the idle verdict.
+                self.update_idle();
+                self.broadcast_now();
+            }
+            StateCommand::SetVisemeOverride(viseme) => {
+                self.viseme_override = Some(viseme);
                 self.broadcast_now();
             }
             StateCommand::SetMouthConfig(config) => {
@@ -609,31 +660,37 @@ impl StateMachine {
     fn broadcast_now(&mut self) {
         let emotion = self.effective_emotion().to_string();
         let mouth = self.effective_mouth();
+        let viseme = self.effective_viseme();
         let eyes = self.effective_eyes();
-        self.broadcast(&emotion, mouth, eyes, Instant::now());
+        self.broadcast(&emotion, mouth, viseme, eyes, Instant::now());
     }
 
     fn broadcast(
         &mut self,
         emotion: &str,
         mouth: MouthState,
+        viseme: Option<Viseme>,
         eyes: EyeState,
         now: Instant,
     ) {
+        // "At rest" means no speech: the level mouth is closed and no viseme is
+        // active. Worm frames are only shown at rest (hidden while talking).
+        let at_rest = mouth == MouthState::Closed && viseme.is_none();
         // Worm frame index is part of the change check only at rest: while
         // talking the worms are hidden (empty anim), so their silent
         // advancement must not trigger identical re-renders ~20×/s.
-        let anim_version = if mouth == MouthState::Closed {
+        let anim_version = if at_rest {
             self.anim_version
         } else {
             self.last_frame_keys.2
         };
         // Cheap, allocation-free change check. The resolved frame paths are a
-        // deterministic function of (emotion, eyes, mouth) — the catalog is
-        // immutable at runtime — so this key is exactly equivalent to comparing
-        // the resolved strings, minus the per-call format! allocs.
+        // deterministic function of (emotion, eyes, mouth, viseme) — the catalog
+        // is immutable at runtime — so this key is exactly equivalent to
+        // comparing the resolved strings, minus the per-call format! allocs.
         let changed = emotion != self.last_sent_emotion
             || mouth != self.last_sent_mouth
+            || viseme != self.last_sent_viseme
             || eyes != self.last_sent_eyes
             || self.idle_active != self.last_sent_idle
             || anim_version != self.last_frame_keys.2;
@@ -644,6 +701,10 @@ impl StateMachine {
         // no subscribers allocates nothing.
         let (eyes_frame, mouth_frame) =
             if changed || self.bcast.receiver_count() > 0 {
+                let mouth_frame = self
+                    .catalog
+                    .effective_mouth_frame(mouth, viseme)
+                    .unwrap_or_default();
                 (
                     self.catalog
                         .eyes_frame(
@@ -655,7 +716,7 @@ impl StateMachine {
                             eyes,
                         )
                         .unwrap_or_default(),
-                    self.catalog.mouth_frame(mouth).unwrap_or_default(),
+                    mouth_frame,
                 )
             } else {
                 (String::new(), String::new())
@@ -666,7 +727,8 @@ impl StateMachine {
         // whole block is skipped.
         if self.bcast.receiver_count() > 0 {
             let emotion_overridden = self.emotion_override.is_some();
-            let mouth_overridden = self.mouth_override.is_some();
+            let mouth_overridden =
+                self.mouth_override.is_some() || self.viseme_override.is_some();
             let eyes_overridden = self.eyes_override.is_some();
             let overridden =
                 emotion_overridden || mouth_overridden || eyes_overridden;
@@ -682,6 +744,7 @@ impl StateMachine {
                 mouth_frame: mouth_frame.clone(),
                 default_emotion: self.default_emotion.clone(),
                 idle_smile: self.idle_active,
+                viseme,
             };
             // `send` errors only when there are no receivers; that's fine.
             let _ = self.bcast.send(msg);
@@ -696,8 +759,8 @@ impl StateMachine {
             if key != self.last_frame_keys {
                 self.last_frame_keys = key;
                 self.render_version = self.render_version.wrapping_add(1);
-                // Worms disappear while talking — only show them at rest (closed).
-                let anim = if mouth == MouthState::Closed {
+                // Worms disappear while talking — only show them at rest.
+                let anim = if at_rest {
                     self.anim_frames.clone()
                 } else {
                     Vec::new()
@@ -709,6 +772,7 @@ impl StateMachine {
                         Some(emotion.to_string())
                     },
                     mouth,
+                    viseme,
                     eyes,
                     anim_frames: anim,
                     idle: self.idle_active,
@@ -718,6 +782,7 @@ impl StateMachine {
         }
         self.last_sent_emotion = emotion.to_string();
         self.last_sent_mouth = mouth;
+        self.last_sent_viseme = viseme;
         self.last_sent_eyes = eyes;
         self.last_sent_idle = self.idle_active;
         self.last_vol_broadcast = now;
@@ -864,12 +929,150 @@ mod tests {
                 );
                 m
             },
+            visemes: BTreeMap::new(),
         });
         (cat, dir)
     }
 
     fn mouth_config() -> MouthConfig {
         MouthConfig::all_enabled(0.02, 0.08, 0.18)
+    }
+
+    /// Like [`setup`] but also writes a `visemes/` mouth set and registers it in
+    /// the catalog, for exercising viseme mode.
+    fn setup_viseme() -> (AssetCatalog, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let touch = |rel: &str, rgba: &[u8]| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let img: RgbaImage =
+                RgbaImage::from_raw(2, 2, rgba.to_vec()).unwrap();
+            img.save(&p).unwrap();
+        };
+        touch("base/body.png", &[200, 0, 0, 255].repeat(4));
+        for m in ["closed", "partial", "medium", "open"] {
+            touch(&format!("mouths/{m}.png"), &[0, 255, 0, 255].repeat(4));
+        }
+        for v in [
+            "aa_ah", "ee_ih", "oh_ou", "oo_w", "mbp", "fv", "s_z", "d_t_n",
+            "l_r",
+        ] {
+            touch(&format!("visemes/{v}.png"), &[0, 0, 255, 255].repeat(4));
+        }
+        touch("eyes/open.png", &[255, 255, 255, 255].repeat(4));
+        touch("eyes/closed.png", &[0, 0, 0, 255].repeat(4));
+
+        let cat = AssetCatalog(LayerCatalog {
+            base: vec!["base/body.png".into()],
+            mouths: MouthLayers {
+                closed: Some("mouths/closed.png".into()),
+                partial: Some("mouths/partial.png".into()),
+                medium: Some("mouths/medium.png".into()),
+                open: Some("mouths/open.png".into()),
+            },
+            default_eyes: EyeLayers {
+                open: Some("eyes/open.png".into()),
+                closed: Some("eyes/closed.png".into()),
+            },
+            emotions: BTreeMap::new(),
+            visemes: [
+                "aa_ah", "ee_ih", "oh_ou", "oo_w", "mbp", "fv", "s_z", "d_t_n",
+                "l_r",
+            ]
+            .iter()
+            .map(|v| (v.to_string(), format!("visemes/{v}.png")))
+            .collect(),
+        });
+        (cat, dir)
+    }
+
+    async fn harness_viseme() -> (
+        mpsc::UnboundedSender<StateCommand>,
+        broadcast::Receiver<ServerMessage>,
+        JoinHandle<()>,
+    ) {
+        let (cat, dir) = setup_viseme();
+        let catalog = Arc::new(cat);
+        let compositor = Arc::new(
+            Compositor::new(catalog.clone(), dir.path(), None).unwrap(),
+        );
+        let anim_count: usize =
+            compositor.anim_config().iter().map(|c| c.instances).sum();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (bcast_tx, bcast_rx) = broadcast::channel(64);
+        let init = compositor.render(
+            None,
+            MouthState::Closed,
+            None,
+            EyeState::Open,
+            &[],
+            false,
+            (0, 0),
+        );
+        let (frame_tx, _) = watch::channel(Arc::new(init));
+        let (render_tx, render_rx) = watch::channel(RenderRequest {
+            emotion: None,
+            mouth: MouthState::Closed,
+            viseme: None,
+            eyes: EyeState::Open,
+            anim_frames: vec![0; anim_count],
+            idle: false,
+            version: 0,
+        });
+        spawn_renderer(
+            compositor,
+            render_rx,
+            frame_tx,
+            RENDER_FRAME_MIN,
+            MotionSettings {
+                enabled: false,
+                ..MotionSettings::default()
+            },
+            Arc::new(AtomicU32::new(0.0f32.to_bits())),
+        );
+        let handle = spawn(
+            catalog,
+            mouth_config(),
+            MouthMode::Visemes,
+            crate::audio::EnvelopeControl::new(6.0, 110.0),
+            HashMap::new(),
+            String::new(),
+            anim_count,
+            8.0,
+            false,
+            cmd_tx.clone(),
+            cmd_rx,
+            bcast_tx,
+            render_tx,
+        );
+        (cmd_tx, bcast_rx, handle)
+    }
+
+    #[tokio::test]
+    async fn viseme_mode_resolves_viseme_frame_and_overrides() {
+        let (tx, mut rx, _h) = harness_viseme().await;
+        tx.send(StateCommand::SetViseme(Some(Viseme::Sz))).unwrap();
+        let s = unwrap_state(rx.recv().await.unwrap());
+        assert_eq!(s.mouth_frame, "/frames/visemes/s_z.png");
+
+        // Silence → rest (no viseme), falling back to the level mouth frame.
+        tx.send(StateCommand::SetViseme(None)).unwrap();
+        let s = unwrap_state(rx.recv().await.unwrap());
+        assert_eq!(s.mouth_frame, "/frames/mouths/closed.png");
+
+        // A forced viseme override wins over the classifier.
+        tx.send(StateCommand::SetViseme(Some(Viseme::OoW))).unwrap();
+        let _ = unwrap_state(rx.recv().await.unwrap());
+        tx.send(StateCommand::SetVisemeOverride(Viseme::LR))
+            .unwrap();
+        let s = unwrap_state(rx.recv().await.unwrap());
+        assert_eq!(s.mouth_frame, "/frames/visemes/l_r.png");
+
+        // Clearing the override resumes the classifier's classification.
+        tx.send(StateCommand::ClearMouthOverride).unwrap();
+        let s = unwrap_state(rx.recv().await.unwrap());
+        assert_eq!(s.mouth_frame, "/frames/visemes/oo_w.png");
     }
 
     async fn harness() -> (
@@ -891,6 +1094,7 @@ mod tests {
         let init = compositor.render(
             None,
             MouthState::Closed,
+            None,
             EyeState::Open,
             &[],
             false,
@@ -900,6 +1104,7 @@ mod tests {
         let (render_tx, render_rx) = watch::channel(RenderRequest {
             emotion: None,
             mouth: MouthState::Closed,
+            viseme: None,
             eyes: EyeState::Open,
             anim_frames: vec![0; anim_count],
             idle: false,
@@ -919,6 +1124,7 @@ mod tests {
         let handle = spawn(
             catalog,
             mouth_config(),
+            MouthMode::Levels,
             crate::audio::EnvelopeControl::new(6.0, 110.0),
             timers,
             String::new(),
@@ -958,6 +1164,7 @@ mod tests {
                 mouth_frame,
                 default_emotion: _,
                 idle_smile,
+                viseme: _,
             } => S {
                 emotion,
                 mouth,
@@ -1212,6 +1419,7 @@ mod tests {
         let init = compositor.render(
             None,
             MouthState::Closed,
+            None,
             EyeState::Open,
             &[],
             false,
@@ -1221,6 +1429,7 @@ mod tests {
         let (render_tx, render_rx) = watch::channel(RenderRequest {
             emotion: None,
             mouth: MouthState::Closed,
+            viseme: None,
             eyes: EyeState::Open,
             anim_frames: vec![0; anim_count],
             idle: false,
@@ -1240,6 +1449,7 @@ mod tests {
         let handle = spawn(
             catalog,
             mouth_config(),
+            MouthMode::Levels,
             crate::audio::EnvelopeControl::new(6.0, 110.0),
             HashMap::new(),
             String::new(),

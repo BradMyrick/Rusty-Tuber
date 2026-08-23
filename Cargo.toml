@@ -1,6 +1,6 @@
 [package]
 name = "rusty-tuber"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Headless high-performance PNG-Tuber: drive a PNG avatar from your mic into a virtual webcam (v4l2loopback)."
@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std", "net"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 cpal = "0.15"
 tracing = "0.1"
@@ -24,13 +25,15 @@ rand = "0.9"
 rosc = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 wide = { version = "0.7", default-features = false }
+realfft = "3.5"
+ringbuf = "0.5"
+tract-onnx = "0.23"
 
 # Linux-only: v4l2loopback ioctl/write for the virtual webcam sink.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-serde_json = "1"
 tempfile = "3"
 
 [profile.release]

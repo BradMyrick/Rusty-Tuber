@@ -1,0 +1,8 @@
+torch>=2.0
+torchaudio>=2.0
+numpy>=1.24
+onnx>=1.14
+soundfile>=0.12
+g2p-en>=2.1         # grapheme->phoneme for force_align.py
+onnxruntime>=1.17   # optional: verify the exported model before shipping
+faster-whisper>=1.0     # optional: stream_to_corpus.py transcription

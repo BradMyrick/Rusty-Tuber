@@ -29,12 +29,26 @@ use cpal::{
     SupportedStreamConfig,
 };
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender as SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
+
+use ringbuf::HeapRb;
+
+/// Lock-free SPSC ring buffer of raw mono `f32` samples. The realtime audio
+/// callback (producer) writes captured samples here (multi-channel buffers are
+/// downmixed first); the viseme classifier thread (consumer) drains them for
+/// spectral analysis. Shared behind an `Arc` so the callback can re-create its
+/// producer across capture restarts.
+pub type SampleRing = Arc<HeapRb<f32>>;
+
+/// The sample rate actually in use by the live stream, shared with the viseme
+/// classifier so it can rebuild its mel filterbank when capture falls back to
+/// a device-default rate that differs from the configured one.
+pub type EffectiveRate = Arc<AtomicU32>;
 
 /// How often the capture supervisor re-checks the default input device.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -211,6 +225,8 @@ pub fn start(
     volume: Arc<AtomicU32>,
     cmd_tx: UnboundedSender<StateCommand>,
     restart: SyncSender<()>,
+    sample_sink: Option<SampleRing>,
+    effective_rate: EffectiveRate,
 ) -> Result<Stream> {
     let device = pick_device(audio).context("selecting audio device")?;
     let device_name = device.name().unwrap_or_else(|_| "<unknown>".to_string());
@@ -247,6 +263,8 @@ pub fn start(
         let envelope = envelope.clone();
         let cmd_tx = cmd_tx.clone();
         let restart = restart.clone();
+        let sample_sink = sample_sink.clone();
+        let effective_rate = effective_rate.clone();
         // A stream error (device unplugged, ALSA/xrun failure) triggers a
         // supervisor restart; log it too so a regression is visible.
         let err_cb = move |err| {
@@ -255,7 +273,12 @@ pub fn start(
         };
         let fmt = sample_format;
         let rate = cfg.sample_rate.0;
-        let channels = cfg.channels;
+        let channels = cfg.channels as usize;
+        // One lock-free producer per stream attempt; dropped (and the write
+        // handle released) if the stream build fails and a fallback is retried.
+        let mut producer = sample_sink
+            .as_ref()
+            .map(|rb| ringbuf::Prod::new(rb.clone()));
         device.build_input_stream_raw(
             &cfg,
             fmt,
@@ -263,6 +286,15 @@ pub fn start(
                 // Guard against panics unwinding across the realtime/FFI
                 // boundary, which is UB in cpal callbacks.
                 let _ = catch_unwind(AssertUnwindSafe(|| {
+                    // Publish the live rate so the viseme classifier can
+                    // rebuild its filterbank after a device-default-rate
+                    // fallback. Relaxed: a stale value only delays the rebuild
+                    // by one buffer.
+                    effective_rate.store(rate, Ordering::Relaxed);
+                    // Feed raw samples to the viseme classifier (if enabled).
+                    if let Some(p) = producer.as_mut() {
+                        push_samples(p, data.bytes(), fmt, channels);
+                    }
                     let raw = compute_rms(data.bytes(), fmt);
                     let prev = f32::from_bits(smoothed.load(Ordering::Relaxed));
                     // Per-buffer interval (seconds) derived from the *actual*
@@ -314,10 +346,19 @@ pub fn run_capture_loop(
     envelope: EnvelopeControl,
     volume: Arc<AtomicU32>,
     cmd_tx: UnboundedSender<StateCommand>,
+    sample_sink: Option<SampleRing>,
+    effective_rate: EffectiveRate,
+    stop: Arc<AtomicBool>,
 ) {
     let mut backoff = BACKOFF_MIN;
     let mut last_default: Option<String> = None;
     loop {
+        // Core teardown (hot reload / shutdown): drop the stream and exit so
+        // the device is released for the next incarnation.
+        if stop.load(Ordering::Relaxed) {
+            info!("audio capture loop stopped (core teardown)");
+            return;
+        }
         // Reset the smoothed level so a restart never leaves a stuck-open mouth.
         volume.store(0.0f32.to_bits(), Ordering::Relaxed);
         let (restart_tx, restart_rx) = mpsc::channel::<()>();
@@ -327,6 +368,8 @@ pub fn run_capture_loop(
             volume.clone(),
             cmd_tx.clone(),
             restart_tx,
+            sample_sink.clone(),
+            effective_rate.clone(),
         ) {
             Ok(stream) => {
                 info!("audio capture running");
@@ -417,6 +460,65 @@ fn compute_rms(bytes: &[u8], format: SampleFormat) -> f32 {
             // Unknown newer format: treat as silence rather than panicking.
             0.0
         }
+    }
+}
+
+/// Push a cpal buffer's samples (converted to `f32`, normalised to ~[-1, 1],
+/// and downmixed to mono by averaging interleaved channels - the classifier's
+/// features are mono, matching training) into the viseme classifier's ring
+/// buffer. The common mono-f32 path is allocation-free (`push_slice`); other
+/// formats/channel-counts convert through a small scratch Vec. Both push paths
+/// are lock-free and drop samples when the buffer is full (never blocks the
+/// realtime callback).
+fn push_samples<P: ringbuf::traits::Producer<Item = f32>>(
+    producer: &mut P,
+    bytes: &[u8],
+    fmt: SampleFormat,
+    channels: usize,
+) {
+    let ch = channels.max(1);
+    // Fast path: mono f32, the negotiated common case.
+    if ch == 1 && fmt == SampleFormat::F32 {
+        producer.push_slice(as_f32(bytes));
+        return;
+    }
+    let samples: Vec<f32> = match fmt {
+        SampleFormat::F32 => as_f32(bytes).to_vec(),
+        SampleFormat::F64 => as_f64(bytes).iter().map(|&s| s as f32).collect(),
+        SampleFormat::I16 => {
+            as_i16(bytes).iter().map(|&s| s as f32 / 32_768.0).collect()
+        }
+        SampleFormat::U16 => as_u16(bytes)
+            .iter()
+            .map(|&s| (s as f32 - 32_768.0) / 32_768.0)
+            .collect(),
+        SampleFormat::I32 => as_i32(bytes)
+            .iter()
+            .map(|&s| s as f32 / 2_147_483_648.0)
+            .collect(),
+        SampleFormat::U32 => as_u32(bytes)
+            .iter()
+            .map(|&s| (s as f32 - 2_147_483_648.0) / 2_147_483_648.0)
+            .collect(),
+        SampleFormat::I8 => {
+            as_i8(bytes).iter().map(|&s| s as f32 / 128.0).collect()
+        }
+        SampleFormat::U8 => as_u8(bytes)
+            .iter()
+            .map(|&s| (s as f32 - 128.0) / 128.0)
+            .collect(),
+        _ => return,
+    };
+    let mono: Vec<f32> = if ch == 1 {
+        samples
+    } else {
+        samples
+            .chunks(ch)
+            .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
+            .collect()
+    };
+    if !mono.is_empty() {
+        producer.push_slice(&mono);
     }
 }
 

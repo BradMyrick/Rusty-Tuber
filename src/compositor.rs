@@ -6,7 +6,7 @@
 //! single RGBA frame that feeds the virtual webcam.
 
 use crate::assets::AssetCatalog;
-use crate::protocol::{EyeState, MouthState};
+use crate::protocol::{EyeState, MouthState, Viseme};
 use anyhow::{bail, Context, Result};
 use image::imageops;
 use image::RgbaImage;
@@ -201,6 +201,10 @@ impl Compositor {
         {
             decode_into(asset_root, rel, &mut layers, &fit)?;
         }
+        // Viseme mouth shapes (the sound-recognition set, optional).
+        for rel in catalog.catalog().visemes.values() {
+            decode_into(asset_root, rel, &mut layers, &fit)?;
+        }
         // Default eyes + every emotion eye-set.
         let e = &catalog.catalog().default_eyes;
         if let Some(r) = &e.open {
@@ -262,14 +266,18 @@ impl Compositor {
     /// base then overlays the eye/mouth/anim layers. Each overlay is cropped to
     /// its precomputed opaque bounding box, so a sparse layer (a small worm
     /// sprite on a 2048² canvas) blends only its occupied pixels.
+    /// `viseme`, when set (viseme mode), overrides the level mouth frame with
+    /// the classified viseme shape; it falls back to `mouth` otherwise.
     /// `show_idle` composites the idle resting overlay (`anim/smile/`) on top of
     /// everything else — the character's "resting face" shown after silence.
     /// `offset` (px) translates the whole avatar (head motion); `(0, 0)` takes a
     /// straight-copy fast path.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         emotion: Option<&str>,
         mouth: MouthState,
+        viseme: Option<Viseme>,
         eyes: EyeState,
         anim_frames: &[usize],
         show_idle: bool,
@@ -295,7 +303,8 @@ impl Compositor {
                 overlay_bbox(&mut rgba, layer, self.width, self.height, dx, dy);
             }
         }
-        if let Some(url) = self.catalog.mouth_frame(mouth) {
+        let mouth_url = self.catalog.effective_mouth_frame(mouth, viseme);
+        if let Some(url) = mouth_url {
             if let Some(layer) = self.layers.get(rel_of(&url)) {
                 overlay_bbox(&mut rgba, layer, self.width, self.height, dx, dy);
             }
@@ -712,6 +721,7 @@ mod tests {
                 closed: None,
             },
             emotions: BTreeMap::new(),
+            visemes: BTreeMap::new(),
         });
         (Arc::new(cat), root)
     }
@@ -727,6 +737,7 @@ mod tests {
         let frame = comp.render(
             None,
             MouthState::Partial,
+            None,
             EyeState::Open,
             &[],
             false,
@@ -746,6 +757,7 @@ mod tests {
         let base = comp.render(
             None,
             MouthState::Closed,
+            None,
             EyeState::Open,
             &[],
             false,
@@ -758,6 +770,7 @@ mod tests {
         let shifted = comp.render(
             None,
             MouthState::Closed,
+            None,
             EyeState::Open,
             &[],
             false,
@@ -782,6 +795,7 @@ mod tests {
         let frame = comp.render(
             None,
             MouthState::Closed,
+            None,
             EyeState::Open,
             &[],
             false,
@@ -816,6 +830,7 @@ mod tests {
         let f1 = comp.render(
             None,
             MouthState::Closed,
+            None,
             EyeState::Open,
             &[],
             false,
@@ -826,6 +841,7 @@ mod tests {
         let f2 = comp.render(
             None,
             MouthState::Closed,
+            None,
             EyeState::Open,
             &[],
             true,
@@ -845,6 +861,7 @@ mod tests {
         let f = comp.render(
             None,
             MouthState::Closed,
+            None,
             EyeState::Open,
             &[],
             true,

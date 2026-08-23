@@ -25,7 +25,7 @@
 //! Commands are case-insensitive; blank lines are ignored.
 
 use crate::assets::AssetCatalog;
-use crate::protocol::{EyeState, MouthState};
+use crate::protocol::{EyeState, MouthState, Viseme};
 use crate::state::StateCommand;
 use std::io::BufRead;
 use std::sync::Arc;
@@ -89,6 +89,27 @@ fn parse(line: &str) -> Parsed {
                 )),
             }
         }
+        "viseme" => {
+            if arg.is_empty() {
+                return Parsed::Unknown(format!(
+                    "usage: viseme <{}|auto>",
+                    Viseme::ALL
+                        .iter()
+                        .map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                ));
+            }
+            if arg.eq_ignore_ascii_case("auto") {
+                return Parsed::Command(StateCommand::ClearMouthOverride);
+            }
+            match Viseme::from_str_ci(&arg) {
+                Some(v) => Parsed::Command(StateCommand::SetVisemeOverride(v)),
+                None => Parsed::Unknown(format!(
+                    "invalid viseme: {arg} (aa_ah|ee_ih|oh_ou|oo_w|mbp|fv|s_z|d_t_n|l_r|auto)"
+                )),
+            }
+        }
         "eyes" => {
             if arg.is_empty() {
                 return Parsed::Unknown(
@@ -144,6 +165,7 @@ pub(crate) fn emotion_warning(
 pub fn spawn_stdin(
     cmd_tx: tokio::sync::mpsc::UnboundedSender<StateCommand>,
     catalog: Arc<AssetCatalog>,
+    reload: std::sync::Arc<tokio::sync::Notify>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("control".into())
@@ -163,6 +185,12 @@ pub fn spawn_stdin(
                         // EOF: no more commands. Leave the avatar running.
                         info!("stdin closed; control interface idle");
                         return;
+                    }
+                    Ok(_) if line.trim().eq_ignore_ascii_case("reload") => {
+                        info!(
+                            "reload requested via stdin; rebuilding pipeline"
+                        );
+                        reload.notify_waiters();
                     }
                     Ok(_) => match parse(line.trim()) {
                         Parsed::Ignore => {}
@@ -197,6 +225,9 @@ Rusty-Tuber commands (case-insensitive):
   default <name>          change the resting emotion
   mouth <closed|partial|medium|open>  force a mouth level (ignores mic)
   mouth auto              resume mic-driven mouth
+  viseme <name>           force a viseme shape (viseme mode; aa_ah|ee_ih|oh_ou|oo_w|mbp|fv|s_z|d_t_n|l_r)
+  viseme auto             resume the viseme classifier
+  reload                  re-read config.toml and rebuild (character, model, settings)
   eyes <open|closed>      force eyes (pauses blinking)
   eyes auto               resume blinking
   help | ?                show this message
@@ -246,6 +277,22 @@ mod tests {
         );
         assert_eq!(
             parse("mouth auto"),
+            Parsed::Command(StateCommand::ClearMouthOverride)
+        );
+    }
+
+    #[test]
+    fn parses_viseme_variants() {
+        assert_eq!(
+            parse("viseme s_z"),
+            Parsed::Command(StateCommand::SetVisemeOverride(Viseme::Sz))
+        );
+        assert_eq!(
+            parse("VISEME L-R"),
+            Parsed::Command(StateCommand::SetVisemeOverride(Viseme::LR))
+        );
+        assert_eq!(
+            parse("viseme auto"),
             Parsed::Command(StateCommand::ClearMouthOverride)
         );
     }
