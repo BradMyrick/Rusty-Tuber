@@ -19,7 +19,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use wide::u32x8;
@@ -268,7 +268,15 @@ fn open_device(
     format: WebcamFormat,
     fps: u32,
 ) -> Result<OwnedFd> {
-    let path_str = path.to_str().unwrap_or("/dev/video0").to_owned();
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "webcam device path is not valid UTF-8: {}",
+                path.display()
+            )
+        })?
+        .to_owned();
     // A device path with an interior NUL byte can't be passed to `open(2)`; fail
     // cleanly rather than panic inside an `unsafe` block.
     let c_path = std::ffi::CString::new(path_str.as_str())
@@ -283,10 +291,12 @@ fn open_device(
     let fd =
         unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
     if fd < 0 {
-        anyhow::bail!(
-            "opening webcam device {} (is v4l2loopback loaded? `sudo modprobe v4l2loopback`)",
+        let os = std::io::Error::last_os_error();
+        return Err(anyhow::Error::new(os).context(format!(
+            "opening webcam device {} (is v4l2loopback loaded? \
+             `sudo modprobe v4l2loopback`)",
             path.display()
-        );
+        )));
     }
     // SAFETY: `fd` is a valid, open, non-negative file descriptor returned by
     // the `open` call above and not owned by anyone else; `OwnedFd` takes
@@ -347,6 +357,31 @@ fn open_device(
             std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
         );
     }
+    // The driver may adjust the requested format. A loopback device created
+    // with pinned dimensions that don't match ours would accept S_FMT but
+    // silently negotiate something else — every subsequent whole-frame
+    // `write()` would then fail. Read the negotiated values back and refuse
+    // the mismatch loudly instead.
+    // SAFETY: `vfmt` was fully initialised before the ioctl above (the pix
+    // arm), and the kernel wrote the negotiated `struct v4l2_pix_format`
+    // back into the same arm for a VIDEO_OUTPUT type — reading `pix` here
+    // observes only initialised memory.
+    let got = unsafe { vfmt.fmt.pix };
+    if got.width != width || got.height != height || got.pixelformat != fourcc {
+        anyhow::bail!(
+            "device {} negotiated {}x{} {:?} but we render {}x{} {:?} — \
+             recreate the v4l2loopback module with matching max_width/\
+             max_height (e.g. `sudo modprobe v4l2loopback \
+             video_nr=N max_width={width} max_height={height}`)",
+            path.display(),
+            got.width,
+            got.height,
+            WebcamFormat::from_u32(got.pixelformat),
+            width,
+            height,
+            WebcamFormat::from_u32(fourcc),
+        );
+    }
 
     // Advertise the frame interval. Without this v4l2loopback reports
     // timeperframe = 1/-1 (0.000 fps), which makes OBS / ffplay free-run their
@@ -393,7 +428,14 @@ fn open_device(
     Ok(fd)
 }
 
-/// Spawn the webcam loop on a dedicated thread.
+/// How long to keep retrying a busy device during a hot reload (the previous
+/// core's webcam thread closes its fd asynchronously).
+const OPEN_RETRY_ATTEMPTS: u32 = 10;
+const OPEN_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Spawn the webcam loop on a dedicated thread. Returns the thread's join
+/// handle so the supervisor can watch for a panic (a dead webcam thread is
+/// otherwise a silent black-frame outage).
 ///
 /// Two write cadences, selected by `steady`:
 ///
@@ -418,14 +460,25 @@ pub fn spawn_webcam(
     format: WebcamFormat,
     fps: u32,
     steady: bool,
-) -> Result<()> {
+) -> Result<std::thread::JoinHandle<()>> {
     let initial = frame_rx.borrow().clone();
     let out_w = initial.width;
     let out_h = initial.height;
-    let fd =
-        open_device(&device, out_w, out_h, format, fps).with_context(|| {
-            format!("setting up webcam device {}", device.display())
-        })?;
+    // The previous core's webcam fd closes asynchronously during a hot
+    // reload; a momentary EBUSY is expected — retry briefly before giving up
+    // (giving up means running without webcam output until the next reload).
+    let fd = open_device_with_retry(
+        &device,
+        out_w,
+        out_h,
+        format,
+        fps,
+        OPEN_RETRY_ATTEMPTS,
+        OPEN_RETRY_DELAY,
+    )
+    .with_context(|| {
+        format!("setting up webcam device {}", device.display())
+    })?;
     info!(
         device = %device.display(),
         width = out_w,
@@ -440,7 +493,7 @@ pub fn spawn_webcam(
         "virtual webcam output started"
     );
 
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("webcam".into())
         .spawn(move || {
             // A current-thread runtime drives the `watch`/`interval` futures so
@@ -579,7 +632,51 @@ pub fn spawn_webcam(
         })
         .expect("spawn webcam thread");
 
-    Ok(())
+    Ok(handle)
+}
+
+/// [`open_device`] with a short bounded retry for transiently-busy devices
+/// (a hot reload races the previous core's fd close). Non-busy errors fail
+/// immediately; the retry only covers "device is being released right now".
+fn open_device_with_retry(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    format: WebcamFormat,
+    fps: u32,
+    attempts: u32,
+    delay: Duration,
+) -> Result<OwnedFd> {
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match open_device(path, width, height, format, fps) {
+            Ok(fd) => {
+                if attempt > 0 {
+                    info!(
+                        device = %path.display(),
+                        attempts = attempt + 1,
+                        "webcam device became available after retry"
+                    );
+                }
+                return Ok(fd);
+            }
+            Err(e) => {
+                let busy = e
+                    .root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.raw_os_error() == Some(libc::EBUSY));
+                if !busy {
+                    return Err(e);
+                }
+                debug!(device = %path.display(), "webcam device busy; retrying");
+                last_err = Some(e);
+                std::thread::sleep(delay);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("webcam device stayed busy for {attempts} attempts")
+    }))
 }
 
 /// A thin wrapper to write to a raw fd (the v4l2loopback write() interface).

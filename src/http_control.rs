@@ -22,13 +22,14 @@
 //! All responses carry permissive CORS headers (this is a LAN control plane
 //! for an avatar, not an auth boundary); `OPTIONS` preflight returns 204.
 
-use crate::assets::AssetCatalog;
 use crate::config::ControlSettings;
+use crate::control::CoreHandles;
 use crate::protocol::{EyeState, MouthState, ServerMessage, Viseme};
 use crate::state::StateCommand;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,23 +40,53 @@ use tracing::{info, warn};
 const MAX_BODY: usize = 64 * 1024;
 const MAX_HEAD: usize = 8 * 1024;
 
-/// Shared status the HTTP server reports. The `state` field is refreshed by a
-/// forwarder task that subscribes to the avatar-state broadcast.
+/// Shared status the HTTP server reports. `character`/`mouth_mode`/
+/// `pipeline_up` are refreshed by the supervisor whenever a core is built or
+/// torn down; `latest_state` is refreshed by a forwarder task that subscribes
+/// to the avatar-state broadcast.
 pub struct ControlStatus {
     pub started: Instant,
-    pub character: String,
-    pub mouth_mode: String,
+    pub character: RwLock<String>,
+    pub mouth_mode: RwLock<String>,
+    pub pipeline_up: AtomicBool,
     pub latest_state: RwLock<Option<ServerMessage>>,
 }
 
 impl ControlStatus {
-    pub fn new(character: String, mouth_mode: String) -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(ControlStatus {
             started: Instant::now(),
-            character,
-            mouth_mode,
+            character: RwLock::new(String::new()),
+            mouth_mode: RwLock::new(String::new()),
+            pipeline_up: AtomicBool::new(false),
             latest_state: RwLock::new(None),
         })
+    }
+
+    /// Record the core description at install time.
+    pub async fn set_core(&self, character: String, mouth_mode: String) {
+        *self.character.write().await = character;
+        *self.mouth_mode.write().await = mouth_mode;
+    }
+}
+
+/// mtime of the config file as last seen by the watcher / manual rewriters,
+/// shared so a `POST /character` (which writes the file and reloads directly)
+/// doesn't cause the watcher to fire a second, redundant reload.
+#[derive(Default)]
+pub struct WatchState {
+    last: Mutex<Option<SystemTime>>,
+}
+
+impl WatchState {
+    pub fn shared() -> Arc<Self> {
+        Arc::new(WatchState {
+            last: Mutex::new(None),
+        })
+    }
+
+    fn record(&self, t: Option<SystemTime>) {
+        *self.last.lock().unwrap() = t;
     }
 }
 
@@ -66,66 +97,61 @@ struct Request {
     body: Vec<u8>,
 }
 
-/// Bind and spawn the control server. Returns the bound address, or `None` if
-/// the configured address could not be bound (the pipeline continues without
-/// the HTTP surface).
+/// Bind and spawn the control server (process-lifetime).
+///
+/// The server outlives pipeline cores: it routes through [`CoreHandles`], so
+/// it keeps serving `/reload`, `/shutdown`, `/character`, and `/status` even
+/// while no core is running (e.g. a config that failed to load) — which is
+/// exactly when remote recovery matters. State-changing endpoints return 503
+/// while the pipeline is down. Bind settings (`http_addr`, `enabled`) are read
+/// once at startup; everything else hot-reloads.
 pub async fn spawn_server(
-    cmd_tx: mpsc::UnboundedSender<StateCommand>,
+    cores: Arc<CoreHandles>,
     reload: Arc<Notify>,
-    stop: watch::Receiver<bool>,
+    shutdown: watch::Sender<bool>,
     status: Arc<ControlStatus>,
-    catalog: Arc<AssetCatalog>,
     cfg: ControlSettings,
     cfg_path: PathBuf,
-) -> Option<std::net::SocketAddr> {
+    watch_state: Arc<WatchState>,
+) {
     let addr: std::net::SocketAddr = match cfg.http_addr.parse() {
         Ok(a) => a,
         Err(e) => {
             warn!(error = %e, addr = %cfg.http_addr, "control server disabled (bad http_addr)");
-            return None;
+            return;
         }
     };
     let listener = match TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
             warn!(error = %e, addr = %addr, "control server disabled (bind failed)");
-            return None;
+            return;
         }
     };
-    let bound = listener.local_addr().ok();
-    if let Some(a) = &bound {
+    if let Ok(a) = listener.local_addr() {
         info!(addr = %a, "HTTP control server listening");
     }
     let characters_dir = characters_dir(&cfg_path);
+    let ctx = HttpCtx {
+        cores,
+        reload,
+        shutdown,
+        status,
+        characters_dir,
+        cfg_path,
+        watch_state,
+    };
     tokio::spawn(async move {
-        let mut stop = stop;
         loop {
-            tokio::select! {
-                _ = stop.changed() => {
-                    if *stop.borrow() {
-                        return;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let Ok((socket, _)) = accepted else { continue };
-                    let cmd_tx = cmd_tx.clone();
-                    let reload = reload.clone();
-                    let status = status.clone();
-                    let catalog = catalog.clone();
-                    let characters_dir = characters_dir.clone();
-                    let cfg_path = cfg_path.clone();
-                    tokio::spawn(async move {
-                        handle_conn(
-                            socket, cmd_tx, reload, status, catalog,
-                            characters_dir, cfg_path.clone(),
-                        )
-                        .await;
-                    });
-                }
-            }
+            let Ok((socket, peer)) = listener.accept().await else {
+                continue;
+            };
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                handle_conn(socket, peer, ctx).await;
+            });
         }
     });
-    bound
 }
 
 /// `assets/characters/` inferred from the config path's directory — the usual
@@ -137,7 +163,8 @@ fn characters_dir(cfg_path: &Path) -> PathBuf {
         .join("assets/characters")
 }
 
-/// Refresh [`ControlStatus::latest_state`] from the state broadcast.
+/// Refresh [`ControlStatus::latest_state`] from the state broadcast. One
+/// forwarder per core; it ends when the core's broadcast channel closes.
 pub fn spawn_state_mirror(
     mut rx: broadcast::Receiver<ServerMessage>,
     status: Arc<ControlStatus>,
@@ -149,14 +176,23 @@ pub fn spawn_state_mirror(
     });
 }
 
-async fn handle_conn(
-    mut socket: TcpStream,
-    cmd_tx: mpsc::UnboundedSender<StateCommand>,
+/// Everything a connection handler needs beyond the request itself. Cheap to
+/// clone (Arcs + two paths); built once by [`spawn_server`].
+#[derive(Clone)]
+struct HttpCtx {
+    cores: Arc<CoreHandles>,
     reload: Arc<Notify>,
+    shutdown: watch::Sender<bool>,
     status: Arc<ControlStatus>,
-    catalog: Arc<AssetCatalog>,
     characters_dir: PathBuf,
     cfg_path: PathBuf,
+    watch_state: Arc<WatchState>,
+}
+
+async fn handle_conn(
+    mut socket: TcpStream,
+    peer: std::net::SocketAddr,
+    ctx: HttpCtx,
 ) {
     let req = match read_request(&mut socket).await {
         Ok(Some(r)) => r,
@@ -177,16 +213,7 @@ async fn handle_conn(
         return;
     }
 
-    let (code, body) = route(
-        &req,
-        &cmd_tx,
-        &reload,
-        &status,
-        &catalog,
-        &characters_dir,
-        &cfg_path,
-    )
-    .await;
+    let (code, body) = route(&req, peer, &ctx).await;
     let _ = respond(&mut socket, code, &body).await;
 }
 
@@ -292,62 +319,97 @@ async fn respond_raw(
 /// Route a request to (status, JSON body).
 async fn route(
     req: &Request,
-    cmd_tx: &mpsc::UnboundedSender<StateCommand>,
-    reload: &Arc<Notify>,
-    status: &Arc<ControlStatus>,
-    catalog: &Arc<AssetCatalog>,
-    characters_dir: &Path,
-    cfg_path: &Path,
+    peer: std::net::SocketAddr,
+    ctx: &HttpCtx,
 ) -> (u16, String) {
+    let HttpCtx {
+        cores,
+        reload,
+        shutdown,
+        status,
+        characters_dir,
+        cfg_path,
+        watch_state,
+    } = ctx;
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/status") => get_status(status, catalog).await,
+        ("GET", "/status") => get_status(status, cores).await,
         ("GET", "/characters") => get_characters(characters_dir),
         ("POST", "/viseme") => {
-            let name = body_str(req, "name");
-            match name.as_deref() {
-                Some("auto") | None => {
-                    send(cmd_tx, StateCommand::ClearMouthOverride)
+            with_core(cores, |cmd_tx| {
+                let name = body_str(req, "name");
+                match name.as_deref() {
+                    Some("auto") | None => {
+                        send(cmd_tx, StateCommand::ClearMouthOverride)
+                    }
+                    Some(n) => match Viseme::from_str_ci(n) {
+                        Some(v) => {
+                            send(cmd_tx, StateCommand::SetVisemeOverride(v))
+                        }
+                        None => bad_request(&format!("unknown viseme {n:?}")),
+                    },
                 }
-                Some(n) => match Viseme::from_str_ci(n) {
-                    Some(v) => send(cmd_tx, StateCommand::SetVisemeOverride(v)),
-                    None => bad_request(&format!("unknown viseme {n:?}")),
-                },
-            }
+            })
+            .await
         }
         ("POST", "/mouth") => {
-            let level = body_str(req, "level");
-            match level.as_deref() {
-                Some("auto") | None => {
-                    send(cmd_tx, StateCommand::ClearMouthOverride)
+            with_core(cores, |cmd_tx| {
+                let level = body_str(req, "level");
+                match level.as_deref() {
+                    Some("auto") | None => {
+                        send(cmd_tx, StateCommand::ClearMouthOverride)
+                    }
+                    Some(l) => match MouthState::from_str_ci(l) {
+                        Some(m) => {
+                            send(cmd_tx, StateCommand::SetMouthOverride(m))
+                        }
+                        None => {
+                            bad_request(&format!("unknown mouth level {l:?}"))
+                        }
+                    },
                 }
-                Some(l) => match MouthState::from_str_ci(l) {
-                    Some(m) => send(cmd_tx, StateCommand::SetMouthOverride(m)),
-                    None => bad_request(&format!("unknown mouth level {l:?}")),
-                },
-            }
+            })
+            .await
         }
         ("POST", "/eyes") => {
-            let state = body_str(req, "state");
-            match state.as_deref() {
-                Some("auto") | None => {
-                    send(cmd_tx, StateCommand::SetEyesOverride(EyeState::Open));
-                    send(cmd_tx, StateCommand::ClearEyesOverride)
+            with_core(cores, |cmd_tx| {
+                let state = body_str(req, "state");
+                match state.as_deref() {
+                    Some("auto") | None => {
+                        send(cmd_tx, StateCommand::ClearEyesOverride)
+                    }
+                    Some(s) => match EyeState::from_str_ci(s) {
+                        Some(e) => {
+                            send(cmd_tx, StateCommand::SetEyesOverride(e))
+                        }
+                        None => {
+                            bad_request(&format!("unknown eye state {s:?}"))
+                        }
+                    },
                 }
-                Some(s) => match EyeState::from_str_ci(s) {
-                    Some(e) => send(cmd_tx, StateCommand::SetEyesOverride(e)),
-                    None => bad_request(&format!("unknown eye state {s:?}")),
-                },
-            }
+            })
+            .await
         }
         ("POST", "/emotion") => {
-            if let Some(default) = body_str(req, "default") {
-                return send(cmd_tx, StateCommand::SetDefault(default));
-            }
-            let name = body_str(req, "name").unwrap_or_default();
-            send(cmd_tx, StateCommand::TriggerEmotion(name))
+            with_core(cores, |cmd_tx| {
+                if let Some(default) = body_str(req, "default") {
+                    return send(cmd_tx, StateCommand::SetDefault(default));
+                }
+                let name = body_str(req, "name");
+                match name.as_deref() {
+                    None | Some("") => {
+                        send(cmd_tx, StateCommand::ClearOverride)
+                    }
+                    Some(n) => send(
+                        cmd_tx,
+                        StateCommand::TriggerEmotion(n.to_string()),
+                    ),
+                }
+            })
+            .await
         }
         ("POST", "/reload") => {
-            reload.notify_waiters();
+            info!(%peer, "reload requested via HTTP");
+            reload.notify_one();
             ok(&json!({"reloading": true}))
         }
         ("POST", "/character") => {
@@ -355,37 +417,69 @@ async fn route(
             if name.is_empty() {
                 return bad_request("missing character name");
             }
-            match switch_character(cfg_path, &name) {
+            match switch_character(cfg_path, characters_dir, &name, watch_state)
+            {
                 Ok(()) => {
-                    reload.notify_waiters();
+                    info!(%peer, name, character_switch = true, "config rewritten; reloading");
+                    reload.notify_one();
                     ok(&json!({"switching_to": name}))
                 }
                 Err(e) => bad_request(&format!("{e:#}")),
             }
         }
-        ("POST", "/shutdown") => send(cmd_tx, StateCommand::Shutdown),
+        ("POST", "/shutdown") => {
+            info!(%peer, "shutdown requested via HTTP");
+            let _ = shutdown.send(true);
+            ok(&json!({"ok": true}))
+        }
         _ => (404, json!({"error": "not found"}).to_string()),
+    }
+}
+
+/// Run an endpoint handler against the running core's command channel; 503
+/// with a recovery hint when no core is running.
+async fn with_core<F>(cores: &Arc<CoreHandles>, f: F) -> (u16, String)
+where
+    F: FnOnce(&mpsc::UnboundedSender<StateCommand>) -> (u16, String),
+{
+    match cores.current() {
+        Some(core) => f(&core.cmd_tx),
+        None => (
+            503,
+            json!({
+                "error": "pipeline is not running (config failed to load); \
+                          fix config.toml, then POST /reload"
+            })
+            .to_string(),
+        ),
     }
 }
 
 async fn get_status(
     status: &Arc<ControlStatus>,
-    catalog: &Arc<AssetCatalog>,
+    cores: &Arc<CoreHandles>,
 ) -> (u16, String) {
     let state = status.latest_state.read().await.clone();
+    let character = status.character.read().await.clone();
+    let mouth_mode = status.mouth_mode.read().await.clone();
+    let up = cores.current().is_some();
+    let (emotions, visemes_available): (Vec<String>, Vec<String>) =
+        match cores.current() {
+            Some(core) => (
+                core.catalog.emotions().map(str::to_string).collect(),
+                core.catalog.catalog().visemes.keys().cloned().collect(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
     let body = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_s": status.started.elapsed().as_secs(),
-        "character": status.character,
-        "mouth_mode": status.mouth_mode,
-        "emotions": catalog.emotions().collect::<Vec<_>>(),
+        "pipeline": if up { "running" } else { "down" },
+        "character": character,
+        "mouth_mode": mouth_mode,
+        "emotions": emotions,
         "visemes": Viseme::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
-        "visemes_available": catalog
-            .catalog()
-            .visemes
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
+        "visemes_available": visemes_available,
         "state": state,
     });
     ok(&body)
@@ -405,33 +499,71 @@ fn get_characters(characters_dir: &Path) -> (u16, String) {
 }
 
 /// Rewrite `[engine].asset_root` in `config.toml` to the given character.
-fn switch_character(cfg_path: &Path, name: &str) -> anyhow::Result<()> {
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
-        anyhow::bail!("invalid character name {name:?}");
+///
+/// Hardening:
+/// - `name` must be `[A-Za-z0-9_-]+` (no quotes/newlines/`=` that could
+///   inject TOML, no path separators).
+/// - the character directory must exist (a typo can't break the pipeline).
+/// - only the `asset_root` line **inside the `[engine]` section** is
+///   rewritten (not the first match anywhere in the file).
+/// - the write is atomic (temp file + rename) so a concurrent config read
+///   never sees a torn file.
+/// - the watcher's last-seen mtime is bumped so the write doesn't trigger a
+///   second, redundant reload.
+fn switch_character(
+    cfg_path: &Path,
+    characters_dir: &Path,
+    name: &str,
+    watch_state: &WatchState,
+) -> anyhow::Result<()> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        anyhow::bail!(
+            "invalid character name {name:?} (allowed: letters, digits, `-`, `_`)"
+        );
+    }
+    if !characters_dir.join(name).is_dir() {
+        anyhow::bail!(
+            "unknown character {name:?} (see GET /characters for the list)"
+        );
     }
     let text = std::fs::read_to_string(cfg_path)?;
     let mut out = String::with_capacity(text.len());
     let mut replaced = false;
+    let mut in_engine_section = false;
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if !replaced
+        if trimmed.starts_with('[') {
+            in_engine_section =
+                trimmed.trim_end().eq_ignore_ascii_case("[engine]");
+        } else if !replaced
+            && in_engine_section
             && trimmed.starts_with("asset_root")
             && trimmed.contains('=')
         {
             let indent = &line[..line.len() - trimmed.len()];
             out.push_str(&format!(
-                "{indent}asset_root = \"assets/characters/{name}\""
+                "{indent}asset_root = \"assets/characters/{name}\"\n"
             ));
             replaced = true;
-        } else {
-            out.push_str(line);
+            continue; // newline already appended
         }
+        out.push_str(line);
         out.push('\n');
     }
     if !replaced {
         anyhow::bail!("no asset_root line found in {}", cfg_path.display());
     }
-    std::fs::write(cfg_path, out)?;
+    // Atomic write: readers never observe a half-written config.
+    let tmp = cfg_path.with_extension("toml.tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, cfg_path)?;
+    // Record the new mtime so the config watcher doesn't fire a second
+    // reload for the change we just made ourselves.
+    watch_state.record(mtime(cfg_path));
     Ok(())
 }
 
@@ -466,40 +598,39 @@ fn bad_request(msg: &str) -> (u16, String) {
     (400, json!({"error": msg}).to_string())
 }
 
-/// Spawn the config-file watcher: polls `config.toml`'s mtime and fires the
-/// reload signal when it changes (after a short settle delay, so an editor's
-/// partial write doesn't reload twice).
+/// Spawn the config-file watcher (process-lifetime): polls `config.toml`'s
+/// mtime and fires the reload signal when it changes (after a short settle
+/// delay, so an editor's partial write doesn't reload twice).
+///
+/// `watch_state` carries the last-seen mtime, shared with [`switch_character`]
+/// so a programmatic rewrite doesn't double-fire. `enabled` mirrors the
+/// current config's `[control].watch_config` (updated by the supervisor on
+/// each reload) — when off, the watcher idles instead of firing.
 pub fn spawn_config_watcher(
     cfg_path: PathBuf,
     reload: Arc<Notify>,
-    stop: watch::Receiver<bool>,
+    watch_state: Arc<WatchState>,
+    enabled: Arc<AtomicBool>,
 ) {
-    let initial = mtime(&cfg_path);
+    watch_state.record(mtime(&cfg_path));
     tokio::spawn(async move {
-        let mut stop = stop;
-        let mut last = initial;
         loop {
-            tokio::select! {
-                _ = stop.changed() => {
-                    if *stop.borrow() {
-                        return;
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                    let now = mtime(&cfg_path);
-                    if now != last {
-                        // Wait for the write to settle, then re-check.
-                        tokio::time::sleep(Duration::from_millis(400)).await;
-                        let settled = mtime(&cfg_path);
-                        if settled != last {
-                            last = settled;
-                            info!(
-                                config = %cfg_path.display(),
-                                "config.toml changed; reloading"
-                            );
-                            reload.notify_waiters();
-                        }
-                    }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if !enabled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let now = mtime(&cfg_path);
+            if now != *watch_state.last.lock().unwrap() {
+                // Wait for the write to settle, then re-check.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let settled = mtime(&cfg_path);
+                if settled != *watch_state.last.lock().unwrap() {
+                    watch_state.record(settled);
+                    info!(
+                        config = %cfg_path.display(),
+                        "config.toml changed; reloading"
+                    );
+                    reload.notify_one();
                 }
             }
         }
@@ -514,16 +645,24 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 mod tests {
     use super::*;
 
+    fn write_cfg(dir: &tempfile::TempDir, text: &str) -> PathBuf {
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, text).unwrap();
+        cfg
+    }
+
     #[test]
     fn switch_character_rewrites_asset_root() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join("config.toml");
-        std::fs::write(
-            &cfg,
+        let chars = dir.path().join("assets/characters");
+        std::fs::create_dir_all(chars.join("fudder")).unwrap();
+        std::fs::create_dir_all(chars.join("baldie")).unwrap();
+        let cfg = write_cfg(
+            &dir,
             "[engine]\n# comment\ndefault_emotion = \"\"\nasset_root = \"assets/characters/baldie\"\n",
-        )
-        .unwrap();
-        switch_character(&cfg, "fudder").unwrap();
+        );
+        switch_character(&cfg, &chars, "fudder", &WatchState::shared())
+            .unwrap();
         let text = std::fs::read_to_string(&cfg).unwrap();
         assert!(text.contains("asset_root = \"assets/characters/fudder\""));
         assert!(text.contains("# comment"));
@@ -532,9 +671,70 @@ mod tests {
     }
 
     #[test]
-    fn switch_character_rejects_traversal() {
-        let err = switch_character(Path::new("x.toml"), "../evil");
+    fn switch_character_rejects_traversal_and_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let chars = dir.path().join("assets/characters");
+        std::fs::create_dir_all(&chars).unwrap();
+        let cfg = write_cfg(&dir, "[engine]\nasset_root = \"x\"\n");
+        for bad in [
+            "../evil",
+            "a/b",
+            "a\\b",
+            "a\"b",
+            "name\nasset_root = \"evil\"",
+            "x=y",
+            "sp ace",
+            "",
+        ] {
+            assert!(
+                switch_character(&cfg, &chars, bad, &WatchState::shared())
+                    .is_err(),
+                "expected rejection: {bad:?}"
+            );
+        }
+        // File untouched by the rejected attempts.
+        assert!(std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("asset_root = \"x\""));
+    }
+
+    #[test]
+    fn switch_character_requires_existing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let chars = dir.path().join("assets/characters");
+        std::fs::create_dir_all(chars.join("real")).unwrap();
+        let cfg = write_cfg(&dir, "[engine]\nasset_root = \"x\"\n");
+        let err = switch_character(&cfg, &chars, "typo", &WatchState::shared());
         assert!(err.is_err());
+        assert!(err.unwrap_err().to_string().contains("unknown character"));
+    }
+
+    #[test]
+    fn switch_character_only_rewrites_inside_engine_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let chars = dir.path().join("assets/characters");
+        std::fs::create_dir_all(chars.join("fudder")).unwrap();
+        let cfg = write_cfg(
+            &dir,
+            // A decoy `asset_root`-prefixed line in another section.
+            "[other]\nasset_root_note = \"keep me\"\n[engine]\nasset_root = \"assets/characters/baldie\"\n",
+        );
+        switch_character(&cfg, &chars, "fudder", &WatchState::shared())
+            .unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("asset_root_note = \"keep me\""));
+        assert!(text.contains("asset_root = \"assets/characters/fudder\""));
+    }
+
+    #[test]
+    fn switch_character_atomic_write_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let chars = dir.path().join("assets/characters");
+        std::fs::create_dir_all(chars.join("fudder")).unwrap();
+        let cfg = write_cfg(&dir, "[engine]\nasset_root = \"x\"\n");
+        switch_character(&cfg, &chars, "fudder", &WatchState::shared())
+            .unwrap();
+        assert!(!cfg.with_extension("toml.tmp").exists());
     }
 
     #[test]

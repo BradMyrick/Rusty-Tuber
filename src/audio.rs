@@ -32,7 +32,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender as SyncSender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 
@@ -52,6 +52,9 @@ pub type EffectiveRate = Arc<AtomicU32>;
 
 /// How often the capture supervisor re-checks the default input device.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the supervisor checks the stop flag between default-device
+/// polls, so teardown (hot reload / shutdown) is noticed promptly.
+const STOP_POLL_SLICE: Duration = Duration::from_millis(200);
 /// Initial retry delay after a capture failure; doubles up to the cap.
 const BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
@@ -376,8 +379,18 @@ pub fn run_capture_loop(
                 backoff = BACKOFF_MIN;
                 let watch_default =
                     audio.device.is_empty() && audio.mode == AudioMode::Input;
+                // Poll in short slices so a core teardown (hot reload /
+                // shutdown) is noticed within ~200 ms instead of a full
+                // DEFAULT_POLL_INTERVAL; the default-device name check only
+                // runs every DEFAULT_POLL_INTERVAL of accumulated time.
+                let mut next_default_poll =
+                    Instant::now() + DEFAULT_POLL_INTERVAL;
                 loop {
-                    match restart_rx.recv_timeout(DEFAULT_POLL_INTERVAL) {
+                    if stop.load(Ordering::Relaxed) {
+                        info!("audio capture loop stopped (core teardown)");
+                        return;
+                    }
+                    match restart_rx.recv_timeout(STOP_POLL_SLICE) {
                         Ok(()) => {
                             info!(
                                 "audio stream interrupted; restarting capture"
@@ -385,7 +398,11 @@ pub fn run_capture_loop(
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if watch_default {
+                            if watch_default
+                                && Instant::now() >= next_default_poll
+                            {
+                                next_default_poll =
+                                    Instant::now() + DEFAULT_POLL_INTERVAL;
                                 if let Some(name) = default_input_name() {
                                     // First observation just records the name;
                                     // a later change triggers a restart.

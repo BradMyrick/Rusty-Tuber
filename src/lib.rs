@@ -39,28 +39,83 @@ pub async fn run(cfg: config::AppConfig) -> Result<()> {
 
 /// Bring up the headless avatar pipeline, supervised.
 ///
-/// The pipeline (assets, state, render, audio, viseme classifier, control
-/// surfaces) is built by [`run_core`]. When anything requests a reload —
-/// `POST /reload`, OSC `/reload`, the `reload` stdin command, or a change to
-/// `config.toml` on disk (when `[control].watch_config`) — the core is torn
-/// down and rebuilt from a freshly re-read config, without restarting the
-/// process. A config that fails to re-parse keeps the previous core running.
+/// The pipeline core (assets, state, render, audio, viseme classifier) is
+/// built by [`run_core`]. The **control surfaces** — stdin reader, HTTP
+/// control plane, OSC server, config watcher — are process-lifetime and route
+/// through the swappable [`control::CoreHandles`] slot, so they survive
+/// reloads and keep working even while no core is running (e.g. a config that
+/// fails to load), which is exactly when remote recovery matters.
+///
+/// When anything requests a reload — `POST /reload`, OSC `/reload`, the
+/// `reload` stdin command, or a change to `config.toml` on disk (when
+/// `[control].watch_config`) — the core is torn down and rebuilt from a
+/// freshly re-read config, without restarting the process. A config that
+/// fails to re-parse keeps the previous core running.
+///
+/// Bind settings of the control surfaces (`[control].http_addr`, `[osc]`
+/// addresses) are read once at startup; everything else hot-reloads.
 pub async fn run_with_path(
     cfg: config::AppConfig,
     cfg_path: PathBuf,
 ) -> Result<()> {
     let mut cfg = cfg;
+
+    // --- Process-lifetime signals & control surfaces ------------------------
+    // `reload` uses `notify_one` (permit-storing): a reload requested while a
+    // core is still being built is remembered, not silently dropped.
+    let reload = Arc::new(Notify::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cores = control::CoreHandles::new();
+    let status = http_control::ControlStatus::new();
+    let watch_state = http_control::WatchState::shared();
+    let watch_enabled = Arc::new(AtomicBool::new(cfg.control.watch_config));
+
+    if cfg.control.enabled {
+        http_control::spawn_server(
+            cores.clone(),
+            reload.clone(),
+            shutdown_tx.clone(),
+            status.clone(),
+            cfg.control.clone(),
+            cfg_path.clone(),
+            watch_state.clone(),
+        )
+        .await;
+    }
+    if cfg.osc.enabled {
+        osc::spawn_server(cores.clone(), cfg.osc.clone(), reload.clone()).await;
+    }
+    http_control::spawn_config_watcher(
+        cfg_path.clone(),
+        reload.clone(),
+        watch_state.clone(),
+        watch_enabled.clone(),
+    );
+    control::spawn_stdin(cores.clone(), reload.clone(), shutdown_tx.clone());
+
     loop {
-        let reload = Arc::new(Notify::new());
-        match run_core(cfg.clone(), cfg_path.clone(), reload).await {
+        match run_core(
+            cfg.clone(),
+            reload.clone(),
+            shutdown_rx.clone(),
+            cores.clone(),
+            status.clone(),
+        )
+        .await
+        {
             CoreExit::Shutdown => {
+                let _ = shutdown_tx.send(true);
                 info!("shutdown complete");
                 return Ok(());
             }
             CoreExit::Reload => {
                 info!("reloading pipeline from {}", cfg_path.display());
                 match config::AppConfig::from_path(&cfg_path) {
-                    Ok(new) => cfg = new,
+                    Ok(new) => {
+                        watch_enabled
+                            .store(new.control.watch_config, Ordering::Relaxed);
+                        cfg = new;
+                    }
                     Err(e) => warn!(
                         error = %format!("{e:#}"),
                         "config re-read failed; continuing with the previous config"
@@ -74,26 +129,21 @@ pub async fn run_with_path(
 /// Build and run one incarnation of the pipeline until shutdown or reload.
 async fn run_core(
     cfg: config::AppConfig,
-    cfg_path: PathBuf,
     reload: Arc<Notify>,
+    shutdown_rx: watch::Receiver<bool>,
+    cores: Arc<control::CoreHandles>,
+    status: Arc<http_control::ControlStatus>,
 ) -> CoreExit {
     // Per-core stop flag: set during teardown so OS threads (audio capture,
-    // viseme classifier) and socket-bound tasks (OSC, HTTP) exit promptly
-    // instead of lingering until their next event.
-    let (stop_tx, stop_rx) = watch::channel(false);
+    // viseme classifier) exit promptly instead of lingering until their next
+    // event.
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     // --- Asset catalog -----------------------------------------------------
     let catalog = match assets::AssetCatalog::load(&cfg.engine.asset_root) {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            warn!(
-                error = %format!("{e:#}"),
-                "asset catalog failed to load; pipeline not started \
-                 (fix config.toml and reload)"
-            );
-            // Wait for a reload that fixes it; shutdown still works.
-            return wait_reload_or_shutdown(reload).await;
+            return core_failed(e, reload, shutdown_rx, &cores, &status).await
         }
     };
     info!(
@@ -120,11 +170,7 @@ async fn run_core(
     let mouth_config = match cfg.thresholds.to_mouth_config() {
         Ok(m) => m,
         Err(e) => {
-            warn!(
-                error = %format!("{e:#}"),
-                "invalid thresholds; pipeline not started (fix config.toml and reload)"
-            );
-            return wait_reload_or_shutdown(reload).await;
+            return core_failed(e, reload, shutdown_rx, &cores, &status).await
         }
     };
     let envelope =
@@ -137,11 +183,7 @@ async fn run_core(
     ) {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            warn!(
-                error = %format!("{e:#}"),
-                "compositor failed to build; pipeline not started"
-            );
-            return wait_reload_or_shutdown(reload).await;
+            return core_failed(e, reload, shutdown_rx, &cores, &status).await
         }
     };
     let anim_count: usize =
@@ -193,7 +235,7 @@ async fn run_core(
     // never outpace what the webcam can sink (and what it advertises via S_PARM).
     let render_frame_min =
         std::time::Duration::from_secs_f32(1.0 / cfg.webcam.fps as f32);
-    state::spawn_renderer(
+    let render_handle = state::spawn_renderer(
         compositor.clone(),
         render_rx,
         frame_tx.clone(),
@@ -201,6 +243,7 @@ async fn run_core(
         cfg.motion.clone(),
         volume_atomic.clone(),
     );
+    supervise_thread("render", render_handle);
 
     let state_handle = state::spawn(
         catalog.clone(),
@@ -221,64 +264,35 @@ async fn run_core(
     state::spawn_blink_scheduler(cmd_tx.clone(), cfg.blink.clone());
     state::spawn_anim_scheduler(cmd_tx.clone(), compositor.anim_config());
 
-    // --- OSC control surface (UDP) -----------------------------------------
-    // Inbound OSC commands drive the avatar over the same command channel the
-    // stdin reader uses; the optional outbound stream mirrors state back to a
-    // dashboard. Config validation has already checked the addresses.
-    if cfg.osc.enabled {
-        osc::spawn_server(
-            cmd_tx.clone(),
-            catalog.clone(),
-            cfg.osc.clone(),
-            reload.clone(),
-            stop_rx.clone(),
+    // Publish the running core to the process-lifetime control surfaces
+    // (stdin/HTTP/OSC route through `cores`; the HTTP /status reflects it).
+    cores.install(control::CoreControl {
+        cmd_tx: cmd_tx.clone(),
+        catalog: catalog.clone(),
+    });
+    status
+        .set_core(
+            cfg.engine
+                .asset_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string(),
+            format!("{:?}", cfg.mouth.mode).to_lowercase(),
         )
         .await;
-        if !cfg.osc.send_addr.is_empty() {
-            if let Ok(addr) = cfg.osc.send_addr.parse::<std::net::SocketAddr>()
-            {
-                osc::spawn_client(bcast_tx.subscribe(), addr);
-            } else {
-                warn!(
-                    addr = %cfg.osc.send_addr,
-                    "OSC state mirror disabled (bad send_addr)"
-                );
-            }
-        }
-    }
+    status.pipeline_up.store(true, Ordering::Relaxed);
+    http_control::spawn_state_mirror(bcast_tx.subscribe(), status.clone());
 
-    // --- HTTP control plane + config watcher --------------------------------
-    let control_status = http_control::ControlStatus::new(
-        cfg.engine
-            .asset_root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string(),
-        format!("{:?}", cfg.mouth.mode).to_lowercase(),
-    );
-    http_control::spawn_state_mirror(
-        bcast_tx.subscribe(),
-        control_status.clone(),
-    );
-    if cfg.control.enabled {
-        http_control::spawn_server(
-            cmd_tx.clone(),
-            reload.clone(),
-            stop_rx.clone(),
-            control_status.clone(),
-            catalog.clone(),
-            cfg.control.clone(),
-            cfg_path.clone(),
-        )
-        .await;
-    }
-    if cfg.control.watch_config {
-        http_control::spawn_config_watcher(
-            cfg_path.clone(),
-            reload.clone(),
-            stop_rx.clone(),
-        );
+    // Optional outbound OSC state mirror (needs this core's broadcast).
+    if cfg.osc.enabled && !cfg.osc.send_addr.is_empty() {
+        match cfg.osc.send_addr.parse::<std::net::SocketAddr>() {
+            Ok(addr) => osc::spawn_client(bcast_tx.subscribe(), addr),
+            Err(_) => warn!(
+                addr = %cfg.osc.send_addr,
+                "OSC state mirror disabled (bad send_addr)"
+            ),
+        }
     }
 
     // --- Virtual webcam sink (Linux v4l2loopback) --------------------------
@@ -292,7 +306,7 @@ async fn run_core(
                     (out_w, out_h),
                 ) {
                     Ok(bg) => {
-                        if let Err(e) = webcam::spawn_webcam(
+                        match webcam::spawn_webcam(
                             webcam_rx,
                             dev.clone(),
                             bg,
@@ -300,7 +314,13 @@ async fn run_core(
                             cfg.webcam.fps,
                             cfg.webcam.steady,
                         ) {
-                            warn!(error = %format!("{e:#}"), "webcam output disabled");
+                            Ok(handle) => {
+                                supervise_thread("webcam", handle)
+                            }
+                            Err(e) => warn!(
+                                error = %format!("{e:#}"),
+                                "webcam output disabled"
+                            ),
                         }
                     }
                     Err(e) => warn!(
@@ -352,7 +372,7 @@ async fn run_core(
 
     if let (true, Some(ring)) = (viseme_mode, sample_ring.clone()) {
         let model = viseme::build_model(&cfg.viseme);
-        viseme::spawn_viseme(
+        let viseme_handle = viseme::spawn_viseme(
             ringbuf::Cons::new(ring.clone()),
             cfg.viseme.clone(),
             cfg.audio.sample_rate,
@@ -361,10 +381,11 @@ async fn run_core(
             model,
             cmd_tx.clone(),
         );
+        supervise_thread("viseme classifier", viseme_handle);
     }
 
     let audio_stop = stop_flag.clone();
-    std::thread::spawn(move || {
+    let audio_handle = std::thread::spawn(move || {
         audio::run_capture_loop(
             cfg.audio,
             envelope,
@@ -375,12 +396,7 @@ async fn run_core(
             audio_stop,
         );
     });
-    // --- Control interface (stdin) -----------------------------------------
-    // The seam for hotkeys / scripts: simple text commands on stdin, parsed
-    // into [`state::StateCommand`]s. See the [`control`] module. The reader
-    // outlives its core (a blocking stdin read cannot be cancelled); stale
-    // readers exit on their next line once the command channel is gone.
-    control::spawn_stdin(cmd_tx.clone(), catalog.clone(), reload.clone());
+    supervise_thread("audio capture", audio_handle);
 
     info!(
         "rusty-tuber running headless; type `help` on stdin for commands, \
@@ -388,42 +404,82 @@ async fn run_core(
     );
 
     // --- Run until shutdown / reload ----------------------------------------
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
+    let signal = shutdown_signal();
+    tokio::pin!(signal);
+    let mut shutdown_rx = shutdown_rx;
     let mut state_handle = state_handle;
     let exit = tokio::select! {
-        _ = &mut shutdown => {
+        _ = &mut signal => {
             info!("received shutdown signal");
+            CoreExit::Shutdown
+        }
+        _ = shutdown_rx.changed() => {
+            info!("shutdown requested via control interface");
             CoreExit::Shutdown
         }
         _ = reload.notified() => CoreExit::Reload,
         _ = &mut state_handle => {
-            info!("control interface requested shutdown");
+            info!("state task ended; shutting down");
             CoreExit::Shutdown
         }
     };
 
     // --- Tear down ---------------------------------------------------------
-    // Signal every service, stop the state task, and abort lingering tasks.
+    // Retire the core's control handles first (frontends get a clean 503
+    // instead of sending into a dying channel), then signal the OS threads,
+    // stop the state task, and give the webcam fd a beat to close so the next
+    // core can reopen the device.
+    cores.clear();
+    status.pipeline_up.store(false, Ordering::Relaxed);
     stop_flag.store(true, Ordering::Relaxed);
-    let _ = stop_tx.send(true);
     let _ = cmd_tx.send(state::StateCommand::Shutdown);
     let _ = state_handle.await;
-    // Give socket-bound tasks a beat to observe the stop signal and release
-    // their ports so the next core can rebind.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     exit
 }
 
-/// A core that failed to build waits for either a reload (someone fixed the
-/// config) or a shutdown signal.
-async fn wait_reload_or_shutdown(reload: Arc<Notify>) -> CoreExit {
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
+/// A core that failed to build: log loudly, mark the pipeline down for the
+/// control surfaces (they answer 503 / recovery hints), and wait for a reload
+/// (someone fixes `config.toml`) or a shutdown. The process-lifetime control
+/// surfaces (stdin `reload`, `POST /reload`, the config watcher) keep working
+/// — this is how a broken config is recovered remotely.
+async fn core_failed(
+    e: anyhow::Error,
+    reload: Arc<Notify>,
+    shutdown_rx: watch::Receiver<bool>,
+    cores: &Arc<control::CoreHandles>,
+    status: &Arc<http_control::ControlStatus>,
+) -> CoreExit {
+    warn!(
+        error = %format!("{e:#}"),
+        "pipeline failed to build; not started. Fix config.toml, then \
+         reload (stdin `reload`, POST /reload, or just save the file when \
+         watch_config is on)."
+    );
+    cores.clear();
+    status.pipeline_up.store(false, Ordering::Relaxed);
+    let signal = shutdown_signal();
+    tokio::pin!(signal);
+    let mut shutdown_rx = shutdown_rx;
     tokio::select! {
-        _ = &mut shutdown => CoreExit::Shutdown,
+        _ = &mut signal => CoreExit::Shutdown,
+        _ = shutdown_rx.changed() => CoreExit::Shutdown,
         _ = reload.notified() => CoreExit::Reload,
     }
+}
+
+/// Watch a pipeline OS thread: log (once, loudly) if it dies from a panic
+/// instead of exiting cleanly, so a dead subsystem is visible rather than a
+/// silently half-alive pipeline. The supervisor thread exits as soon as the
+/// supervised thread does.
+fn supervise_thread(name: &'static str, handle: std::thread::JoinHandle<()>) {
+    std::thread::spawn(move || match handle.join() {
+        Ok(()) => {}
+        Err(_) => tracing::error!(
+            thread = name,
+            "pipeline thread panicked; its subsystem is degraded until reload"
+        ),
+    });
 }
 
 /// Wait for Ctrl-C / SIGTERM.

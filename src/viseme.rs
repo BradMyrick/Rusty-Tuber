@@ -96,7 +96,9 @@ impl MelFeatures {
         self.n_mels
     }
 
-    /// Consume samples and produce `(energy, mel)` per completed frame.
+    /// Consume samples and produce `(energy, mel)` per completed frame. A
+    /// frame whose FFT fails (a construction-invariant break, not an input
+    /// property) is skipped rather than panicking the classifier thread.
     pub fn process(&mut self, new_samples: &[f32]) -> Vec<(f32, Vec<f32>)> {
         self.samples.extend_from_slice(new_samples);
         let mut out = Vec::new();
@@ -104,8 +106,9 @@ impl MelFeatures {
             let start = self.next_frame_start;
             let end = start + self.window_size;
             let frame = self.samples[start..end].to_vec();
-            let (energy, mel) = self.mel_frame(&frame);
-            out.push((energy, mel));
+            if let Some((energy, mel)) = self.mel_frame(&frame) {
+                out.push((energy, mel));
+            }
             self.next_frame_start += self.hop_size;
         }
         // Samples before `next_frame_start` have been fully consumed by the
@@ -117,8 +120,11 @@ impl MelFeatures {
         out
     }
 
-    /// Compute one log-mel frame plus its raw RMS energy.
-    fn mel_frame(&mut self, frame: &[f32]) -> (f32, Vec<f32>) {
+    /// Compute one log-mel frame plus its raw RMS energy. `None` only on an
+    /// FFT failure, which cannot happen with correctly-sized buffers (the
+    /// sizes are fixed at construction) — skip defensively instead of
+    /// panicking.
+    fn mel_frame(&mut self, frame: &[f32]) -> Option<(f32, Vec<f32>)> {
         // RMS energy of the raw window (silence gate).
         let energy = rms(frame);
 
@@ -127,9 +133,15 @@ impl MelFeatures {
         for (i, &s) in frame.iter().enumerate() {
             self.scratch[i] = s * self.window[i];
         }
-        self.fft
-            .process(&mut self.scratch, &mut self.spectrum)
-            .expect("realfft process");
+        if let Err(e) = self.fft.process(&mut self.scratch, &mut self.spectrum)
+        {
+            tracing::warn!(
+                error = %e,
+                "mel FFT failed (skipping frame); this indicates an internal \
+                 buffer-size bug"
+            );
+            return None;
+        }
 
         let mut mel = vec![0.0f32; self.n_mels];
         for (m, filter) in self.mel_filters.iter().enumerate() {
@@ -141,7 +153,7 @@ impl MelFeatures {
             }
             mel[m] = (acc + 1e-10).log10();
         }
-        (energy, mel)
+        Some((energy, mel))
     }
 }
 
@@ -508,7 +520,13 @@ pub fn spawn_viseme(
             let keep_samples = sample_rate as usize
                 * (cfg.context_frames * cfg.hop_ms as usize + 250)
                 / 1000;
-            let mut last_err_log = Instant::now() - Duration::from_secs(10); // let the first error log immediately
+            // Rate-limit anchor for inference-error logging. `checked_sub`
+            // (not `-`): on a machine with <10 s of monotonic uptime the
+            // plain subtraction would panic; fall back to "long ago" so the
+            // first error logs immediately.
+            let mut last_err_log = Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(|| Instant::now() - Duration::from_millis(1));
             loop {
                 // Core teardown (hot reload / shutdown).
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {

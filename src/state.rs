@@ -71,7 +71,7 @@ pub fn spawn_renderer(
     frame_min: Duration,
     motion: MotionSettings,
     volume: Arc<AtomicU32>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("render".into())
         .spawn(move || {
@@ -167,7 +167,7 @@ pub fn spawn_renderer(
                 }
             });
         })
-        .expect("spawn render thread");
+        .expect("spawn render thread")
 }
 
 /// Minimum interval between volume-only broadcasts (meter refresh cap).

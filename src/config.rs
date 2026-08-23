@@ -74,6 +74,18 @@ pub enum WebcamFormat {
     Bgr4,
 }
 
+impl WebcamFormat {
+    /// Inverse of the V4L2 fourcc mapping (for logging negotiated formats).
+    #[cfg(target_os = "linux")]
+    pub fn from_u32(fourcc: u32) -> Option<Self> {
+        match fourcc {
+            x if x == u32::from_le_bytes(*b"YUYV") => Some(WebcamFormat::Yuyv),
+            x if x == u32::from_le_bytes(*b"BGR4") => Some(WebcamFormat::Bgr4),
+            _ => None,
+        }
+    }
+}
+
 /// Audio capture latency preset. `low` uses small buffers (~256 frames, ~6 ms
 /// at 44.1 kHz) for snappy mouth response; `stable` uses larger buffers
 /// (~1024, ~23 ms) for setups that glitch at small buffer sizes.
@@ -707,6 +719,10 @@ impl AppConfig {
 
     /// Enforce structural invariants. Does not check that the asset catalog
     /// exists on disk (that happens later, non-fatally).
+    ///
+    /// This is the **single gate**: everything a config could get wrong is
+    /// rejected here (at startup and on every hot reload), so no deferred
+    /// validation can fail later inside `run_core` and wedge the pipeline.
     pub fn validate(&self) -> Result<()> {
         let t = &self.thresholds;
         if !(t.partial < t.medium && t.medium < t.open) {
@@ -718,12 +734,17 @@ impl AppConfig {
             );
         }
         for v in [t.partial, t.medium, t.open] {
-            if !v.is_finite() || v < 0.0 {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
                 bail!(
-                    "[thresholds] values must be non-negative finite numbers"
+                    "[thresholds] values must be RMS levels in [0.0, 1.0] \
+                     (got {v})"
                 );
             }
         }
+        // Cross-check the derived mouth config (enabled-levels set etc.) — the
+        // same call `run_core` uses, so a config accepted here can never fail
+        // there.
+        self.thresholds.to_mouth_config()?;
 
         for ms in [self.audio.attack_ms, self.audio.release_ms] {
             if !ms.is_finite() || !(0.1..=2000.0).contains(&ms) {
@@ -767,6 +788,11 @@ impl AppConfig {
         if !(1..=120).contains(&self.webcam.fps) {
             bail!("[webcam].fps must be in [1, 120] (got {})", self.webcam.fps);
         }
+        // The chroma fill must parse wherever the webcam path eventually uses
+        // it — reject at the gate, not at webcam spawn.
+        self.webcam.background_rgb().map_err(|e| {
+            anyhow::anyhow!("[webcam].background: {}", format!("{e:#}").trim())
+        })?;
 
         for (name, secs) in &self.timers {
             if !secs.is_finite() || *secs <= 0.0 {
@@ -778,9 +804,10 @@ impl AppConfig {
         if b.min_interval <= 0.0 || !b.min_interval.is_finite() {
             bail!("[blink].min_interval must be positive and finite");
         }
-        if b.max_interval < b.min_interval {
+        if !b.max_interval.is_finite() || b.max_interval < b.min_interval {
             bail!(
-                "[blink].max_interval ({}) must be >= min_interval ({})",
+                "[blink].max_interval ({}) must be finite and >= \
+                 min_interval ({})",
                 b.max_interval,
                 b.min_interval
             );
@@ -1034,6 +1061,39 @@ surprised = 2.5
         assert!(mk("[webcam]\nfps = 0\n").is_err());
         assert!(mk("[webcam]\nfps = 121\n").is_err());
         assert!(mk("[webcam]\nfps = 60\n").is_ok());
+    }
+
+    #[test]
+    fn webcam_rejects_bad_chroma_color() {
+        let mk = |toml: &str| {
+            AppConfig::from_toml_str(&format!("{MINIMAL}\n{toml}"))
+        };
+        assert!(mk("[webcam]\nbackground = \"#ff\"\n").is_err());
+        assert!(mk("[webcam]\nbackground = \"notacolor\"\n").is_err());
+        assert!(mk("[webcam]\nbackground = \"00ff00\"\n").is_ok());
+        assert!(mk("[webcam]\nbackground = \"#00FF7F\"\n").is_ok());
+    }
+
+    #[test]
+    fn thresholds_are_rms_levels_in_unit_range() {
+        let mk = |toml: &str| {
+            AppConfig::from_toml_str(&format!("{MINIMAL}\n{toml}"))
+        };
+        // Out-of-range values are rejected at the config gate (not later,
+        // inside the pipeline).
+        assert!(mk("[thresholds]\nopen = 2.0\n").is_err());
+        assert!(mk("[thresholds]\npartial = -0.1\n").is_err());
+        assert!(mk("[thresholds]\nmedium = nan\n").is_err());
+    }
+
+    #[test]
+    fn blink_max_interval_must_be_finite() {
+        let mk = |toml: &str| {
+            AppConfig::from_toml_str(&format!("{MINIMAL}\n{toml}"))
+        };
+        assert!(mk("[blink]\nmax_interval = inf\n").is_err());
+        assert!(mk("[blink]\nmax_interval = -1\n").is_err());
+        assert!(mk("[blink]\nmin_interval = 2.0\nmax_interval = 2.0\n").is_ok());
     }
 
     #[test]
