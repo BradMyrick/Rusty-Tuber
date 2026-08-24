@@ -8,31 +8,33 @@
 //!
 //! ## Inbound addresses
 //!
-//! | address       | argument              | effect                         |
-//! |---------------|-----------------------|--------------------------------|
-//! | `/emotion`    | string name           | trigger an eye-expression set  |
-//! | `/clear`      | —                     | drop the emotion override      |
-//! | `/default`    | string name           | change the resting emotion     |
-//! | `/mouth`      | int 0–3 or name       | force a mouth level            |
-//! | `/mouth/auto` | —                     | resume mic-driven mouth        |
-//! | `/eyes`       | int 0–1 or name       | force eyes open/closed         |
-//! | `/eyes/auto`  | —                     | resume blinking                |
+//! | address        | argument              | effect                         |
+//! |----------------|-----------------------|--------------------------------|
+//! | `/emotion`     | string name           | trigger an eye-expression set  |
+//! | `/clear`       | —                     | drop the emotion override      |
+//! | `/default`     | string name           | change the resting emotion     |
+//! | `/mouth`       | int 0–3 or name       | force a mouth level            |
+//! | `/mouth/auto`  | —                     | resume mic-driven mouth        |
+//! | `/viseme`      | int 0–8 or name       | force a viseme shape           |
+//! | `/viseme/auto` | —                     | resume the viseme classifier   |
+//! | `/eyes`        | int 0–1 or name       | force eyes open/closed         |
+//! | `/eyes/auto`   | —                     | resume blinking                |
+//! | `/reload`      | —                     | rebuild the pipeline from disk |
 //!
 //! ## Outbound addresses
 //!
 //! With `[osc].send_addr` set, every visible state change emits
 //! `/state <emotion:s> <mouth:s> <eyes:s> <volume:f> <idle_smile:T/F>`.
 
-use crate::assets::AssetCatalog;
 use crate::config::OscSettings;
-use crate::control::emotion_warning;
-use crate::protocol::{EyeState, MouthState, ServerMessage};
+use crate::control::{emotion_warning, CoreHandles};
+use crate::protocol::{EyeState, MouthState, ServerMessage, Viseme};
 use crate::state::StateCommand;
 use rosc::{OscMessage, OscPacket, OscType};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 /// Maximum inbound datagram we accept (far larger than any control message).
@@ -59,6 +61,12 @@ pub fn map_message(msg: &OscMessage) -> Option<StateCommand> {
             .and_then(mouth)
             .map(StateCommand::SetMouthOverride),
         "/mouth/auto" => Some(StateCommand::ClearMouthOverride),
+        "/viseme" => msg
+            .args
+            .first()
+            .and_then(viseme)
+            .map(StateCommand::SetVisemeOverride),
+        "/viseme/auto" => Some(StateCommand::ClearMouthOverride),
         "/eyes" => msg
             .args
             .first()
@@ -91,6 +99,16 @@ fn mouth(t: &OscType) -> Option<MouthState> {
     }
 }
 
+/// Accept a viseme shape by string name (e.g. "s_z"), or by its index in
+/// [`Viseme::ALL`] (0=aa_ah … 8=l_r).
+fn viseme(t: &OscType) -> Option<Viseme> {
+    match t {
+        OscType::String(s) => Viseme::from_str_ci(s),
+        OscType::Int(n) => Viseme::ALL.get(*n as usize).copied(),
+        _ => None,
+    }
+}
+
 /// Accept an eye state as a string name or an int 0=open/1=closed.
 fn eyes(t: &OscType) -> Option<EyeState> {
     match t {
@@ -104,16 +122,17 @@ fn eyes(t: &OscType) -> Option<EyeState> {
     }
 }
 
-/// Spawn the inbound OSC server: binds a UDP socket and forwards recognised
-/// messages onto the command channel until the state task drops the sender
-/// (shutdown). Runs as a tokio task — `UdpSocket::recv_from` is fully async and
-/// cancellable, unlike the blocking stdin read that forces [`control`] onto its
-/// own OS thread. Returns the bound address (handy when `listen_addr` used port
-/// `0`), or `None` if the server could not start.
+/// Spawn the inbound OSC server (process-lifetime): binds a UDP socket and
+/// forwards recognised messages onto the command channel of whatever pipeline
+/// core is currently running (via [`CoreHandles`]), so the surface survives
+/// hot reloads. Runs as a tokio task — `UdpSocket::recv_from` is fully async
+/// and cancellable, unlike the blocking stdin read that forces [`control`]
+/// onto its own OS thread. Bind settings (`listen_addr`, `enabled`) are read
+/// once at startup; everything else hot-reloads.
 pub async fn spawn_server(
-    cmd_tx: mpsc::UnboundedSender<StateCommand>,
-    catalog: Arc<AssetCatalog>,
+    cores: Arc<CoreHandles>,
     cfg: OscSettings,
+    reload: std::sync::Arc<tokio::sync::Notify>,
 ) -> Option<SocketAddr> {
     let listen_addr: SocketAddr = match cfg.listen_addr.parse() {
         Ok(a) => a,
@@ -152,15 +171,29 @@ pub async fn spawn_server(
             };
             match packet {
                 OscPacket::Message(m) => {
+                    // Supervisor-level action: rebuild the pipeline from disk.
+                    if m.addr == "/reload" {
+                        info!("OSC /reload: rebuilding pipeline");
+                        reload.notify_one();
+                        continue;
+                    }
                     let Some(cmd) = map_message(&m) else {
                         debug!(addr = %m.addr, "unrecognized OSC address");
                         continue;
                     };
-                    if let Some(w) = emotion_warning(&cmd, &catalog) {
-                        warn!("{w}");
-                    }
-                    if cmd_tx.send(cmd).is_err() {
-                        return; // state task dropped the sender → shutdown
+                    // Route into the current core (if any). A send failure
+                    // just means the core is mid-teardown; the next message
+                    // re-fetches the handles.
+                    if let Some(core) = cores.current() {
+                        if let Some(w) = emotion_warning(&cmd, &core.catalog) {
+                            warn!("{w}");
+                        }
+                        let _ = core.cmd_tx.send(cmd);
+                    } else {
+                        warn!(
+                            "pipeline is not running (config failed to load); \
+                             OSC command ignored"
+                        );
                     }
                 }
                 OscPacket::Bundle(_) => {
@@ -196,6 +229,7 @@ pub fn spawn_client(
                     eyes,
                     volume,
                     idle_smile,
+                    viseme,
                     ..
                 }) => {
                     let msg = OscMessage {
@@ -206,6 +240,11 @@ pub fn spawn_client(
                             OscType::String(eyes.as_str().to_string()),
                             OscType::Float(volume),
                             OscType::Bool(idle_smile),
+                            OscType::String(
+                                viseme
+                                    .map(|v| v.as_str().to_string())
+                                    .unwrap_or_default(),
+                            ),
                         ],
                     };
                     let bytes =
@@ -279,6 +318,24 @@ mod tests {
     }
 
     #[test]
+    fn maps_viseme_by_string_and_int() {
+        assert_eq!(
+            map_message(&msg("/viseme", vec![OscType::String("s_z".into())])),
+            Some(StateCommand::SetVisemeOverride(Viseme::Sz))
+        );
+        assert_eq!(
+            map_message(&msg("/viseme", vec![OscType::Int(8)])),
+            Some(StateCommand::SetVisemeOverride(Viseme::LR))
+        );
+        assert_eq!(
+            map_message(&msg("/viseme/auto", vec![])),
+            Some(StateCommand::ClearMouthOverride)
+        );
+        // out-of-range int → no command
+        assert_eq!(map_message(&msg("/viseme", vec![OscType::Int(9)])), None);
+    }
+
+    #[test]
     fn maps_eyes_by_string_and_int() {
         assert_eq!(
             map_message(&msg("/eyes", vec![OscType::String("closed".into())])),
@@ -306,20 +363,44 @@ mod tests {
 
     // --- End-to-end: real UDP round-trips through the decode/encode path -----
 
+    /// A minimal real catalog on a temp dir (one base body + a mouth set).
+    fn temp_catalog() -> Arc<crate::assets::AssetCatalog> {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        std::fs::create_dir_all(root.join("base")).unwrap();
+        std::fs::create_dir_all(root.join("mouths")).unwrap();
+        std::fs::write(root.join("base/body.png"), b"png").unwrap();
+        std::fs::write(root.join("mouths/closed.png"), b"png").unwrap();
+        std::fs::write(root.join("mouths/open.png"), b"png").unwrap();
+        // Keep the tempdir alive for the catalog's lifetime by leaking it
+        // (test-only; the OS reclaims at process exit).
+        std::mem::forget(d);
+        Arc::new(crate::assets::AssetCatalog::load(&root).unwrap())
+    }
+
     #[tokio::test]
     async fn server_receives_and_forwards_osc_command() {
-        use crate::protocol::LayerCatalog;
+        use crate::control::{CoreControl, CoreHandles};
 
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<StateCommand>();
-        let catalog = Arc::new(AssetCatalog(LayerCatalog::default()));
+        let (cmd_tx, mut cmd_rx) =
+            tokio::sync::mpsc::unbounded_channel::<StateCommand>();
+        let cores = CoreHandles::new();
+        cores.install(CoreControl {
+            cmd_tx,
+            catalog: temp_catalog(),
+        });
         let cfg = OscSettings {
             enabled: true,
             listen_addr: "127.0.0.1:0".to_string(),
             send_addr: String::new(),
         };
-        let bound = spawn_server(cmd_tx, catalog, cfg)
-            .await
-            .expect("server bound");
+        let bound = spawn_server(
+            cores.clone(),
+            cfg,
+            Arc::new(tokio::sync::Notify::new()),
+        )
+        .await
+        .expect("server bound");
 
         let msg = OscMessage {
             addr: "/mouth".to_string(),
@@ -337,6 +418,42 @@ mod tests {
         .expect("command arrived in time")
         .expect("channel open");
         assert_eq!(cmd, StateCommand::SetMouthOverride(MouthState::Open));
+    }
+
+    #[tokio::test]
+    async fn osc_reload_fires_the_shared_reload_signal() {
+        use crate::control::{CoreControl, CoreHandles};
+
+        let (cmd_tx, _cmd_rx) =
+            tokio::sync::mpsc::unbounded_channel::<StateCommand>();
+        let cores = CoreHandles::new();
+        cores.install(CoreControl {
+            cmd_tx,
+            catalog: temp_catalog(),
+        });
+        let cfg = OscSettings {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            send_addr: String::new(),
+        };
+        let reload = Arc::new(tokio::sync::Notify::new());
+        let waiter = reload.notified();
+        tokio::pin!(waiter);
+        let bound = spawn_server(cores, cfg, reload.clone())
+            .await
+            .expect("server bound");
+
+        let msg = OscMessage {
+            addr: "/reload".to_string(),
+            args: vec![],
+        };
+        let bytes = rosc::encoder::encode(&OscPacket::Message(msg)).unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.send_to(&bytes, bound).await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("reload signal fired");
     }
 
     #[tokio::test]
@@ -360,6 +477,7 @@ mod tests {
             mouth_frame: "/frames/mouths/open.png".into(),
             default_emotion: String::new(),
             idle_smile: true,
+            viseme: Some(Viseme::Sz),
         });
 
         let mut buf = vec![0u8; 512];
@@ -384,6 +502,7 @@ mod tests {
                 OscType::String("closed".into()),
                 OscType::Float(0.42),
                 OscType::Bool(true),
+                OscType::String("s_z".into()),
             ]
         );
     }

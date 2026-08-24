@@ -1,0 +1,11 @@
+# Toolchain pin: every contributor (and CI) gets the same stable toolchain
+# with the same components, regardless of their rustup default. This ends
+# the recurring green-locally/red-in-CI formatting drift caused by
+# developer-nightly rustfmt disagreeing with CI's stable rustfmt.
+#
+# The pin applies automatically via rustup when running cargo in this
+# directory; CI's dtolnay/rust-toolchain action installs the same channel.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

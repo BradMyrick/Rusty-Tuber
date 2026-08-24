@@ -1,9 +1,11 @@
 //! Audio capture and analysis.
 //!
 //! Opens a cpal input stream (microphone or a PipeWire loopback *monitor*
-//! source), computes per-buffer RMS loudness, applies an exponential moving
-//! average for stability, and forwards the smoothed level to the state task as
-//! [`StateCommand::SetVolume`].
+//! source), computes per-buffer RMS loudness, and applies an exponential
+//! moving average for stability, published in a lock-free `AtomicU32` (the
+//! bit pattern of an `f32`). The state task polls that atomic — the callback
+//! itself never sends channel messages, since an unbounded-mpsc send
+//! allocates and takes locks, both off-limits on the realtime thread.
 //!
 //! The callback is lock-free: smoothing state lives in an `AtomicU32` storing
 //! the bit pattern of an `f32`, so the realtime audio thread never blocks.
@@ -17,11 +19,10 @@
 //! - `audio.device` non-empty  -> exact device-name match.
 //! - `audio.mode = "input"`    -> system default input (mic).
 //! - `audio.mode = "loopback"` -> first device whose name contains "monitor"
-//!   (PipeWire exposes sink monitors this way). Use `--list-audio-devices` to
+//!   (PipeWire exposes sink monitors this way). Use `list-audio-devices` to
 //!   find the exact name.
 
 use crate::config::{AudioMode, AudioSettings};
-use crate::state::StateCommand;
 use anyhow::{bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -29,15 +30,31 @@ use cpal::{
     SupportedStreamConfig,
 };
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender as SyncSender};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::mpsc::UnboundedSender;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
+
+use ringbuf::HeapRb;
+
+/// Lock-free SPSC ring buffer of raw mono `f32` samples. The realtime audio
+/// callback (producer) writes captured samples here (multi-channel buffers are
+/// downmixed first); the viseme classifier thread (consumer) drains them for
+/// spectral analysis. Shared behind an `Arc` so the callback can re-create its
+/// producer across capture restarts.
+pub type SampleRing = Arc<HeapRb<f32>>;
+
+/// The sample rate actually in use by the live stream, shared with the viseme
+/// classifier so it can rebuild its mel filterbank when capture falls back to
+/// a device-default rate that differs from the configured one.
+pub type EffectiveRate = Arc<AtomicU32>;
 
 /// How often the capture supervisor re-checks the default input device.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the supervisor checks the stop flag between default-device
+/// polls, so teardown (hot reload / shutdown) is noticed promptly.
+const STOP_POLL_SLICE: Duration = Duration::from_millis(200);
 /// Initial retry delay after a capture failure; doubles up to the cap.
 const BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
@@ -74,7 +91,7 @@ impl EnvelopeControl {
     }
 }
 
-/// Entry describing an input device, for the `--list-audio-devices` command.
+/// Entry describing an input device, for the `list-audio-devices` command.
 pub struct DeviceInfo {
     pub name: String,
     pub is_monitor: bool,
@@ -131,7 +148,7 @@ fn pick_device(audio: &AudioSettings) -> Result<Device> {
             }
         }
         bail!(
-            "audio device not found: {:?}. Run `rusty-tuber --list-audio-devices` to see options.",
+            "audio device not found: {:?}. Run `rusty-tuber list-audio-devices` to see options.",
             audio.device
         );
     }
@@ -152,7 +169,7 @@ fn pick_device(audio: &AudioSettings) -> Result<Device> {
             }
             bail!(
                 "no loopback (monitor) device found. \
-                 Run `rusty-tuber --list-audio-devices`; PipeWire sink monitors appear as \
+                 Run `rusty-tuber list-audio-devices`; PipeWire sink monitors appear as \
                  inputs ending in '.monitor'. If none is listed, create one with \
                  `pw-loopback -m '[Capture]' &` or pick a specific device name."
             );
@@ -200,8 +217,10 @@ fn negotiate_config(
 /// alive for the lifetime of the application (dropping it stops capture).
 ///
 /// The smoothed envelope is written to `volume` (an `Arc<AtomicU32>` shared
-/// with the render thread, which reads it to drive head motion) **and** sent to
-/// the state task as [`StateCommand::SetVolume`].
+/// with the state task, which polls it, and with the render thread, which
+/// reads it to drive head motion). **The callback performs no channel sends,
+/// no allocation on the common paths, and takes no locks** — an unbounded-mpsc
+/// send would allocate and lock on the realtime thread.
 ///
 /// `restart` is signalled when the stream's error callback fires, so the caller
 /// (see [`run_capture_loop`]) can drop the stream and re-establish capture.
@@ -209,8 +228,9 @@ pub fn start(
     audio: &AudioSettings,
     envelope: EnvelopeControl,
     volume: Arc<AtomicU32>,
-    cmd_tx: UnboundedSender<StateCommand>,
     restart: SyncSender<()>,
+    sample_sink: Option<SampleRing>,
+    effective_rate: EffectiveRate,
 ) -> Result<Stream> {
     let device = pick_device(audio).context("selecting audio device")?;
     let device_name = device.name().unwrap_or_else(|_| "<unknown>".to_string());
@@ -245,8 +265,9 @@ pub fn start(
     let build = |cfg: StreamConfig| {
         let smoothed = smoothed.clone();
         let envelope = envelope.clone();
-        let cmd_tx = cmd_tx.clone();
         let restart = restart.clone();
+        let sample_sink = sample_sink.clone();
+        let effective_rate = effective_rate.clone();
         // A stream error (device unplugged, ALSA/xrun failure) triggers a
         // supervisor restart; log it too so a regression is visible.
         let err_cb = move |err| {
@@ -255,7 +276,17 @@ pub fn start(
         };
         let fmt = sample_format;
         let rate = cfg.sample_rate.0;
-        let channels = cfg.channels;
+        let channels = cfg.channels as usize;
+        // One lock-free producer per stream attempt; dropped (and the write
+        // handle released) if the stream build fails and a fallback is retried.
+        let mut producer = sample_sink
+            .as_ref()
+            .map(|rb| ringbuf::Prod::new(rb.clone()));
+        // Reusable downmix scratch for non-mono-f32 buffers (e.g. stereo
+        // loopback monitors): sized for the negotiated buffer so the common
+        // case never allocates inside the callback.
+        let mut scratch =
+            Vec::with_capacity(preferred as usize * channels.max(1));
         device.build_input_stream_raw(
             &cfg,
             fmt,
@@ -263,6 +294,21 @@ pub fn start(
                 // Guard against panics unwinding across the realtime/FFI
                 // boundary, which is UB in cpal callbacks.
                 let _ = catch_unwind(AssertUnwindSafe(|| {
+                    // Publish the live rate so the viseme classifier can
+                    // rebuild its filterbank after a device-default-rate
+                    // fallback. Relaxed: a stale value only delays the rebuild
+                    // by one buffer.
+                    effective_rate.store(rate, Ordering::Relaxed);
+                    // Feed raw samples to the viseme classifier (if enabled).
+                    if let Some(p) = producer.as_mut() {
+                        push_samples(
+                            p,
+                            data.bytes(),
+                            fmt,
+                            channels,
+                            &mut scratch,
+                        );
+                    }
                     let raw = compute_rms(data.bytes(), fmt);
                     let prev = f32::from_bits(smoothed.load(Ordering::Relaxed));
                     // Per-buffer interval (seconds) derived from the *actual*
@@ -278,7 +324,6 @@ pub fn start(
                     let coef = (-dt / (tau_ms.max(0.1) / 1000.0)).exp();
                     let next = coef * prev + (1.0 - coef) * raw;
                     smoothed.store(next.to_bits(), Ordering::Relaxed);
-                    let _ = cmd_tx.send(StateCommand::SetVolume(next));
                 }));
             },
             err_cb,
@@ -313,11 +358,19 @@ pub fn run_capture_loop(
     audio: AudioSettings,
     envelope: EnvelopeControl,
     volume: Arc<AtomicU32>,
-    cmd_tx: UnboundedSender<StateCommand>,
+    sample_sink: Option<SampleRing>,
+    effective_rate: EffectiveRate,
+    stop: Arc<AtomicBool>,
 ) {
     let mut backoff = BACKOFF_MIN;
     let mut last_default: Option<String> = None;
     loop {
+        // Core teardown (hot reload / shutdown): drop the stream and exit so
+        // the device is released for the next incarnation.
+        if stop.load(Ordering::Relaxed) {
+            info!("audio capture loop stopped (core teardown)");
+            return;
+        }
         // Reset the smoothed level so a restart never leaves a stuck-open mouth.
         volume.store(0.0f32.to_bits(), Ordering::Relaxed);
         let (restart_tx, restart_rx) = mpsc::channel::<()>();
@@ -325,16 +378,27 @@ pub fn run_capture_loop(
             &audio,
             envelope.clone(),
             volume.clone(),
-            cmd_tx.clone(),
             restart_tx,
+            sample_sink.clone(),
+            effective_rate.clone(),
         ) {
             Ok(stream) => {
                 info!("audio capture running");
                 backoff = BACKOFF_MIN;
                 let watch_default =
                     audio.device.is_empty() && audio.mode == AudioMode::Input;
+                // Poll in short slices so a core teardown (hot reload /
+                // shutdown) is noticed within ~200 ms instead of a full
+                // DEFAULT_POLL_INTERVAL; the default-device name check only
+                // runs every DEFAULT_POLL_INTERVAL of accumulated time.
+                let mut next_default_poll =
+                    Instant::now() + DEFAULT_POLL_INTERVAL;
                 loop {
-                    match restart_rx.recv_timeout(DEFAULT_POLL_INTERVAL) {
+                    if stop.load(Ordering::Relaxed) {
+                        info!("audio capture loop stopped (core teardown)");
+                        return;
+                    }
+                    match restart_rx.recv_timeout(STOP_POLL_SLICE) {
                         Ok(()) => {
                             info!(
                                 "audio stream interrupted; restarting capture"
@@ -342,7 +406,11 @@ pub fn run_capture_loop(
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if watch_default {
+                            if watch_default
+                                && Instant::now() >= next_default_poll
+                            {
+                                next_default_poll =
+                                    Instant::now() + DEFAULT_POLL_INTERVAL;
                                 if let Some(name) = default_input_name() {
                                     // First observation just records the name;
                                     // a later change triggers a restart.
@@ -417,6 +485,70 @@ fn compute_rms(bytes: &[u8], format: SampleFormat) -> f32 {
             // Unknown newer format: treat as silence rather than panicking.
             0.0
         }
+    }
+}
+
+/// Push a cpal buffer's samples (converted to `f32`, normalised to ~[-1, 1],
+/// and downmixed to mono by averaging interleaved channels - the classifier's
+/// features are mono, matching training) into the viseme classifier's ring
+/// buffer. The common mono-f32 path is allocation-free (`push_slice`); other
+/// formats/channel-counts convert through the caller-provided reusable
+/// `scratch` (pre-sized for the negotiated buffer, so steady-state operation
+/// never allocates on the realtime thread). Both push paths are lock-free and
+/// drop samples when the buffer is full (never blocks the realtime callback).
+fn push_samples<P: ringbuf::traits::Producer<Item = f32>>(
+    producer: &mut P,
+    bytes: &[u8],
+    fmt: SampleFormat,
+    channels: usize,
+    scratch: &mut Vec<f32>,
+) {
+    let ch = channels.max(1);
+    // Fast path: mono f32, the negotiated common case.
+    if ch == 1 && fmt == SampleFormat::F32 {
+        producer.push_slice(as_f32(bytes));
+        return;
+    }
+    scratch.clear();
+    match fmt {
+        SampleFormat::F32 => scratch.extend_from_slice(as_f32(bytes)),
+        SampleFormat::F64 => {
+            scratch.extend(as_f64(bytes).iter().map(|&s| s as f32))
+        }
+        SampleFormat::I16 => {
+            scratch.extend(as_i16(bytes).iter().map(|&s| s as f32 / 32_768.0))
+        }
+        SampleFormat::U16 => scratch.extend(
+            as_u16(bytes)
+                .iter()
+                .map(|&s| (s as f32 - 32_768.0) / 32_768.0),
+        ),
+        SampleFormat::I32 => scratch
+            .extend(as_i32(bytes).iter().map(|&s| s as f32 / 2_147_483_648.0)),
+        SampleFormat::U32 => scratch.extend(
+            as_u32(bytes)
+                .iter()
+                .map(|&s| (s as f32 - 2_147_483_648.0) / 2_147_483_648.0),
+        ),
+        SampleFormat::I8 => {
+            scratch.extend(as_i8(bytes).iter().map(|&s| s as f32 / 128.0))
+        }
+        SampleFormat::U8 => scratch
+            .extend(as_u8(bytes).iter().map(|&s| (s as f32 - 128.0) / 128.0)),
+        _ => return,
+    }
+    if ch > 1 {
+        // In-place downmix: frame k of `frames` averages input frames.
+        let frames = scratch.len() / ch;
+        for f in 0..frames {
+            let frame = &scratch[f * ch..(f + 1) * ch];
+            let avg = frame.iter().sum::<f32>() / ch as f32;
+            scratch[f] = avg;
+        }
+        scratch.truncate(frames);
+    }
+    if !scratch.is_empty() {
+        producer.push_slice(scratch);
     }
 }
 

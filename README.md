@@ -20,6 +20,11 @@ Zoom, Discord, and browsers all read as a normal camera.
   mouth layers (same canvas, stacked like a South-Park cutout).
 - **Mic-driven mouth.** RMS loudness maps to four mouth levels
   (`closed → partial → medium → open`), tuned in `config.toml`.
+- **Sound-recognition visemes (optional).** A per-character opt-in mode
+  (`[mouth].mode = "visemes"`) drives nine articulatory mouth shapes
+  (named for the sounds they depict) from a small ONNX classifier over a
+  log-mel spectrogram. Ships a no-network energy fallback so the avatar still
+  reacts without a trained model. See the `baldie` character.
 - **Natural blinking.** A randomised, tunable blink scheduler; add
   `eyes/closed.png` to enable it.
 - **Smile after silence.** Drop a PNG in `anim/smile/` and, after a
@@ -64,7 +69,7 @@ On startup you'll see something like:
 ```
 INFO loaded asset catalog emotions=[] base=["base/body.png"]
 INFO loaded animation group group=worms instances=5 frames=2
-INFO compositor ready width=2048 height=2048 layers=4 anim_instances=5
+INFO compositor ready width=512 height=512 layers=4 anim_instances=5
 INFO auto-detected v4l2loopback device device=/dev/video2 name=Rusty-Tuber
 INFO virtual webcam output started device=/dev/video2 width=512 height=512 format=Yuyv fps=30
 INFO audio capture running
@@ -72,10 +77,81 @@ INFO control interface ready on stdin — type `help` for commands (Ctrl-C to qu
 INFO rusty-tuber running headless; type `help` on stdin for commands, Ctrl-C to quit
 ```
 
-The repo ships three characters under `assets/characters/`: `fudder` (the
-configured default — a mouth/eyes + idle-smile character), `wbc` (a white-blood-
-cell with squirming worm animations), and `default_macaw` (a simple demo). Swap
+The repo ships four characters under `assets/characters/`: `fudder` (a
+mouth/eyes + idle-smile character), `wbc` (a white-blood-cell with squirming
+worm animations), `default_macaw` (a simple demo), and `baldie` (the
+sound-recognition viseme character — set `asset_root` to
+`./assets/characters/baldie/` and `[mouth].mode = "visemes"` to use it). Swap
 `asset_root` in `config.toml` to switch.
+
+### Viseme model contract
+
+Viseme mode feeds the classifier a `[1, context_frames, n_mels]` float32 tensor
+of log-mel frames and reads `[1, classes]` logits. Class order is
+`aa_ah, ee_ih, oh_ou, oo_w, mbp, fv, s_z, d_t_n, l_r`, plus an optional
+trailing `rest` class when `classes = 10`. Point `[viseme].model` at any ONNX
+model matching that
+contract (e.g. a tiny CNN/GRU trained on aligned phonemes). With `model = ""`
+(or an unreadable model) Rusty-Tuber falls back to a deterministic
+energy→shape heuristic, so the avatar still reacts without a trained network.
+
+#### Getting a model
+
+No model file is shipped (trained weights are per-user; `*.onnx` is
+gitignored). Two ways to get one:
+
+- **Train a real classifier** from your own recordings — see
+  "Training a real classifier" below and [`training/`](training/).
+- **Generate a fixed-weight placeholder** (real load + infer path, no
+  recognition) with:
+
+```bash
+pip install onnx numpy
+python3 scripts/gen_placeholder_viseme.py \
+  --out assets/characters/baldie/viseme.onnx --frames 16 --mels 40 --classes 10
+```
+
+`--frames`/`--mels`/`--classes` must match `[viseme].context_frames` /
+`[viseme].n_mels` / `[viseme].classes`. A mismatched model is rejected at
+startup (one dummy inference validates the shapes) and Rusty-Tuber falls back
+to the energy heuristic with a warning. Point `[viseme].model` at the file and
+run — the startup log confirms `loaded viseme ONNX model`.
+
+#### Training a real classifier
+
+A complete, ready-to-run training pipeline lives in [`training/`](training/):
+a feature extractor that mirrors `src/viseme.rs` exactly, a phone→viseme
+mapping, a small CNN, the training loop with ONNX export, and a synthetic-data
+generator for a smoke test. See [`training/README.md`](training/README.md) for
+the GPU-server workflow. The quick summary of the contract:
+
+1. **Features.** Match Rusty-Tuber exactly: 25 ms Hann window, 10 ms hop,
+   40 log-mel bins. The `mel_filterbank` code in `src/viseme.rs` is the
+   reference — use `training/features.py` (a verified line-by-line port)
+   rather than `torchaudio`/`librosa`, whose mel defaults (Slaney scaling,
+   normalisation choices) do **not** match this filterbank.
+2. **Labels.** Use a phoneme-aligned corpus (TIMIT, or Montreal Forced Aligner
+   over LibriSpeech). Map each frame's phoneme to a viseme with the table in
+   [`training/phonemes.py`](training/phonemes.py); drop silence frames or
+   label them as the `rest` class.
+3. **Model.** A small net is enough — e.g. `Conv1d(40→64, k=3) → ReLU →
+   Conv1d(64→64) → GAP → Linear(64, classes)` — a few hundred KB in ONNX.
+4. **Export** with the exact input/output names and dynamic-friendly shape:
+
+```python
+torch.onnx.export(
+    model,
+    torch.zeros(1, context_frames, n_mels),
+    "viseme.onnx",
+    input_names=["mel"],
+    output_names=["logits"],
+    opset_version=13,
+)
+```
+
+5. Drop `viseme.onnx` into the character folder and set `[viseme].model`
+   (plus `n_mels` / `context_frames` / `classes` to match). No recompile needed
+   — the model is loaded at startup.
 
 ### Virtual webcam setup (Linux v4l2loopback)
 
@@ -155,6 +231,9 @@ ignored.
 | `default <name>` | Change the resting emotion. |
 | `mouth <closed\|partial\|medium\|open>` | Force a mouth level (ignores mic). |
 | `mouth auto` | Resume mic-driven mouth. |
+| `viseme <name>` | Force a viseme shape (viseme mode; `aa_ah\|ee_ih\|oh_ou\|oo_w\|mbp\|fv\|s_z\|d_t_n\|l_r`). |
+| `viseme auto` | Resume the viseme classifier. |
+| `reload` | Re-read config.toml and rebuild (character, model, settings). |
 | `eyes <open\|closed>` | Force eyes (pauses blinking). |
 | `eyes auto` | Resume blinking. |
 | `help` / `?` | Show the command list. |
@@ -204,6 +283,9 @@ send_addr = ""                   # optional state mirror, e.g. "127.0.0.1:9001"
 | `/default`    | string name           | change the resting emotion     |
 | `/mouth`      | `0`–`3` or name       | force a mouth level            |
 | `/mouth/auto` | —                     | resume mic-driven mouth        |
+| `/viseme`     | `0`–`8` or name       | force a viseme shape           |
+| `/viseme/auto`| —                     | resume the viseme classifier   |
+| `/reload`     | —                     | rebuild the pipeline from disk |
 | `/eyes`       | `0`–`1` or name       | force eyes open/closed         |
 | `/eyes/auto`  | —                     | resume blinking                |
 
@@ -249,6 +331,21 @@ assets/characters/<character>/
 │   ├── partial.png      level 1                           (optional)
 │   ├── medium.png       level 2                           (optional)
 │   └── open.png         level 3 — fully open              (required)
+├── visemes/             sound-recognition mouth set (optional; used when
+│   │                    [mouth].mode = "visemes")
+│   ├── sil.png          the resting/silence mouth (sil class; `closed.png`
+│   │                    accepted as a legacy alias)     (optional; falls
+│   │                    back to mbp.png when absent)
+│   ├── aa_ah.png        wide vertical jaw drop — AA/AH/AE/AY/AW (hot, bat, car)
+│   ├── ee_ih.png        wide lateral grin, teeth exposed — IY/IH/EY (see, bit)
+│   ├── oh_ou.png        medium circular open O — AO/OW/OY (boat, toy, thought)
+│   ├── oo_w.png         pursed tight circular tunnel — UW/UH/W (you, shoot)
+│   ├── mbp.png          tight closed/puckered lips — M/B/P (mom, pop) — also
+│   │                    the fallback rest shape when closed.png is absent
+│   ├── fv.png           top teeth on lower lip — F/V (five, voice)
+│   ├── s_z.png          clenched teeth / slight grin — S/Z/SH/CH/JH (see, cheese)
+│   ├── d_t_n.png        teeth parted, tongue at ridge — D/T/N/K/G/NG (dog, top)
+│   └── l_r.png          jaw open, curved tongue — L/R/ER (look, red, bird)
 ├── eyes/
 │   ├── open.png         resting eyes                      (required)
 │   ├── closed.png       eyes-closed (blink)               (optional)
@@ -264,6 +361,13 @@ assets/characters/<character>/
   `closed` and `open` are required; `partial`/`medium` are optional and the
   resolver snaps to the nearest available level (e.g. a 2-frame set uses
   `closed` for `partial` and `open` for `medium`).
+- **Visemes** are an alternative, opt-in mouth set (`visemes/*.png`) driven by a
+  sound-recognition classifier instead of volume. Set `[mouth].mode =
+  "visemes"`; the nine shape names must match the stems above. The resting
+  mouth at silence is `visemes/sil.png` when present (falling back to
+  `mbp.png`), not a classifier output — during speech, `mbp` is a classifier
+  class like any other. When a `visemes/` set is present, the
+  `mouths/` level set is optional (viseme mode does not need it).
 - **Eyes** blink between `open.png` and `closed.png`. If `closed.png` is absent
   that expression simply doesn't blink (the `open` frame is reused).
 - **Emotions** are optional named eye-expression sets under `eyes/<emotion>/`.
@@ -328,6 +432,80 @@ python3 scripts/gen_placeholder_assets.py   # needs Pillow
 
 ---
 
+## HTTP control + hot reload
+
+Rusty-Tuber serves a tiny HTTP control plane (`[control]`, default
+`127.0.0.1:9090`) for companion tools (a Stream Deck page, scripts,
+dashboards). The default binds **loopback only**: the control plane carries
+no authentication, so binding `0.0.0.0` exposes avatar control, `config.toml`
+rewrites (`/character`), and `/shutdown` to everything on your LAN —
+including websites, via `no-cors` POSTs from any page you visit while on
+that network. To drive the avatar from **another device**, bind a VPN
+interface address instead (see below). All responses carry permissive CORS
+headers (for same-machine browser tools), and every mutating endpoint logs
+an audit line with the peer address.
+
+| Endpoint | Body | Action |
+|---|---|---|
+| `GET /status` | — | JSON: config, character, emotions, visemes, live state; `pipeline: "running"/"down"` |
+| `GET /characters` | — | installable characters under `assets/characters/` |
+| `POST /viseme` | `{"name":"s_z"}` / `{"name":"auto"}` | force/clear viseme |
+| `POST /mouth` | `{"level":"closed\|partial\|medium\|open\|auto"}` | force/clear mouth level |
+| `POST /eyes` | `{"state":"open\|closed\|auto"}` | force/clear eyes |
+| `POST /emotion` | `{"name":"happy"}` / `{"default":"x"}` | trigger / set resting emotion |
+| `POST /reload` | — | re-read `config.toml`, rebuild the pipeline |
+| `POST /character` | `{"name":"baldie"}` | switch `[engine].asset_root` + reload |
+| `POST /shutdown` | — | graceful exit |
+
+**Hot reload**: any setting, character, or model file can be changed while
+streaming. Edit `config.toml` (or POST `/character`) and trigger a reload via
+`POST /reload`, OSC `/reload`, the stdin `reload` command, or just save the
+file — `watch_config = true` picks up mtime changes automatically. The old
+pipeline (assets, model, audio, webcam output) is torn down and rebuilt from
+the fresh config without restarting the process; a config that fails to
+re-parse keeps the previous pipeline running. The control surfaces (stdin,
+HTTP, OSC, config watcher) are process-lifetime: they keep serving across
+reloads — and even while a broken config leaves the pipeline down
+(state-changing endpoints answer 503 with a recovery hint until you fix the
+config and reload). Only the control planes' own bind addresses
+(`[control].http_addr`, `[osc]` addresses) are read at startup.
+
+### Remote companions (phone / VPN / Meshnet)
+
+To drive the avatar from another device — e.g. a phone running the
+stream-deck page over **NordVPN Meshnet** — bind the control plane to the
+VPN tunnel's interface address instead of loopback:
+
+```toml
+[control]
+http_addr = "100.126.44.66:9090"   # this machine's Meshnet IP
+```
+
+The phone then targets `http://100.126.44.66:9090`. Binding the tunnel
+address (rather than `0.0.0.0`) scopes the unauthenticated plane to the
+VPN's peers only — the LAN and the public internet can't connect — and the
+mesh link itself is encrypted end-to-end. The same trick works for OSC
+(`[osc].listen_addr = "100.x.y.z:9000"`).
+
+Two things to know:
+
+- **Startup order doesn't matter.** A VPN interface address doesn't exist
+  until the tunnel is up; if Rusty-Tuber boots first, the server retries
+  the bind in the background (500 ms → 5 s backoff) and starts serving the
+  moment the tunnel appears. Pipeline bring-up is never blocked by the
+  retry.
+- Find this machine's mesh IP with `nordvpn meshnet peer list` or
+  `ip -brief addr` (Meshnet uses the 100.64.0.0/10 range; the interface is
+  typically `nordlynx`). Mesh IPs are stable per device, so the config
+  won't churn. Audit-log lines will show the phone's mesh address as the
+  peer.
+
+```bash
+curl http://localhost:9090/status
+curl -X POST http://localhost:9090/viseme -d '{"name":"s_z"}'
+curl -X POST http://localhost:9090/character -d '{"name":"fudder"}'
+```
+
 ## Configuration (`config.toml`)
 
 ```toml
@@ -335,18 +513,40 @@ python3 scripts/gen_placeholder_assets.py   # needs Pillow
 sample_rate = 44100        # Target rate (cpal negotiates; not guaranteed).
 latency = "low"            # "low" (~256-frame buffers, ~6ms) | "stable" (~1024, ~23ms).
 # buffer_size = 256        # Optional explicit override; omit to use the latency preset.
-attack_ms = 6              # Envelope attack — mouth-open responsiveness. Smaller = snappier.
-release_ms = 110           # Envelope release — mouth-close smoothness. Larger = less flutter.
+attack_ms = 5              # Envelope attack — mouth-open responsiveness. Smaller = snappier.
+release_ms = 30            # Envelope release — mouth-close smoothness. Larger = less flutter.
 mode = "input"             # "input" (mic) | "loopback" (system output)
-device = ""                # "" = system default; else a name from --list-audio-devices.
+device = ""                # "" = system default; else a name from `list-audio-devices`.
 
-[thresholds]               # RMS level that opens each mouth level. partial < medium < open.
-partial = 0.02
-medium = 0.08
-open = 0.18
+[thresholds]               # RMS levels in [0, 1]. partial < medium < open.
+partial = 0.01
+medium = 0.03
+open = 0.08
 # Optional: active mouth levels (default = all four). Lowest enabled = resting.
 # Disable one to use fewer positions, e.g. 3:
 #   enabled = ["partial", "medium", "open"]
+
+[mouth]                    # Mouth driver: "levels" (RMS → four levels, default)
+mode = "levels"            # or "visemes" (sound-recognition → nine shapes).
+
+[control]                  # HTTP control plane + hot reload (companion tools).
+enabled = true             # GET /status /characters; POST /viseme /mouth /eyes
+http_addr = "127.0.0.1:9090" # /emotion /reload /character /shutdown. Loopback by
+                           # default — no auth. For a remote companion, bind a
+                           # VPN interface address (e.g. a Meshnet IP) to scope
+                           # it to VPN peers; 0.0.0.0 exposes the whole LAN.
+watch_config = true        # Auto-reload when config.toml changes on disk.
+
+[viseme]                   # Sound-recognition classifier. Used when mode = "visemes".
+model = ""                 # Path to an ONNX classifier; "" = energy fallback (no network).
+n_mels = 40                # Mel filterbank bins per frame.
+window_ms = 25             # Analysis window length (ms).
+hop_ms = 10                # Frame hop (ms) — also the classifier's cadence.
+context_frames = 16        # Mel frames fed to the model per inference.
+classes = 10               # 9 visemes, or 10 if the model also emits a "rest" class.
+min_confidence = 0.2       # Below this confidence the mouth rests.
+hold_ms = 60               # Hold a classification this long before switching.
+silence_threshold = 0.005  # Short-time energy below which the mouth rests.
 
 [engine]
 default_emotion = ""       # Resting emotion (eye-set). Empty = base/default eyes.
@@ -518,20 +718,37 @@ OSC (UDP) ──▶ osc server ────────────────�
   behaviour for WebRTC-only setups. Auto-detects the device. The v4l2 ioctl
   structs are modelled as `#[repr(C)]` types with compile-time size/alignment
   assertions (no hand-rolled byte offsets).
-- **`control.rs`** — dependency-free stdin command reader; the seam for hotkeys
-  / scripts.
-- **`osc.rs`** — UDP OSC frontend: maps inbound messages onto the same
-  `StateCommand` channel (`/emotion`, `/mouth`, `/eyes`, …) and optionally
-  mirrors `StateUpdate`s back out as `/state` for a dashboard.
+- **`viseme.rs`** — the sound-recognition path: streaming log-mel features
+  (25 ms Hann / 10 ms hop / 40 bins — mirrored exactly by
+  `training/features.py`), the tract-onnx classifier (with a startup
+  dummy-inference shape check and a deterministic energy fallback), and the
+  confidence/hold-time post-processor. Runs on its own supervised thread.
+- **`control.rs`** — dependency-free stdin command reader (process-lifetime);
+  also home to `CoreHandles`, the swappable slot through which every control
+  frontend reaches the running core across hot reloads.
+- **`http_control.rs`** — the HTTP control plane: request parsing with strict
+  size/timeout/connection limits, the JSON endpoints, the hardened
+  `/character` config rewriter (charset + existence checks, atomic
+  temp+rename write), and the config-file watcher. Peer-address audit
+  logging on every mutating endpoint.
+- **`osc.rs`** — UDP OSC frontend (process-lifetime): maps inbound messages
+  onto the same `StateCommand` channel (`/emotion`, `/mouth`, `/viseme`,
+  `/reload`, …) and optionally mirrors `StateUpdate`s back out as `/state`
+  for a dashboard.
 - **`protocol.rs`** — avatar domain types (`MouthState`/`EyeState`, the layered
   `LayerCatalog`, `MouthConfig`, `EnvelopeConfig`) plus `ServerMessage`, the
   broadcast-channel observation type for embedding code.
 
-The hot path (audio callback) only computes an RMS and maybe sends one channel
-message — no allocation, no locking, no image work. The callback body is wrapped
-in `catch_unwind` so a panic can't unwind across the realtime → FFI boundary.
-Avatar compositing happens off the audio thread on a dedicated render thread,
-coalesced to the webcam's consumption rate.
+The hot path (audio callback) only computes an RMS, pushes samples into a
+lock-free ring, and stores the smoothed level in an atomic — no allocation, no
+locking, no channel sends, no image work. The callback body is wrapped in
+`catch_unwind` so a panic can't unwind across the realtime → FFI boundary. The
+state task polls the volume atomic (5 ms) instead of receiving channel
+messages from the callback. Avatar compositing happens off the audio thread on
+a dedicated render thread, coalesced to the webcam's consumption rate, with
+the previous frame's buffer reclaimed for reuse. Pipeline threads (audio,
+viseme, render, webcam) are supervised: a panic logs one loud error and the
+subsystem degrades visibly until reload, rather than dying silently.
 
 ### Performance & profiling
 
@@ -585,7 +802,9 @@ RUST_LOG=debug cargo run        # verbose logging
 
 CI (`.github/workflows/rust.yml`) runs fmt + clippy + test on every push and
 pull request, plus a weekly `cargo-deny` supply-chain audit (advisories,
-licenses, bans, sources).
+licenses, bans, sources) and a training-pipeline job (`ruff` over
+`training/` + `scripts/`, byte-compile, and a synthetic-data → 1-epoch train
+→ ONNX smoke test).
 
 ## License
 

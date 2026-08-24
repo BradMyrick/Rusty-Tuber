@@ -17,19 +17,66 @@
 //! | `default <name>` | Change the resting emotion. |
 //! | `mouth <closed\|partial\|medium\|open>` | Force a mouth level (ignores mic). |
 //! | `mouth auto` | Resume mic-driven mouth. |
+//! | `viseme <name>` | Force a viseme shape (viseme mode). |
+//! | `viseme auto` | Resume the viseme classifier. |
+//! | `reload` | Re-read `config.toml` and rebuild the pipeline. |
 //! | `eyes <open\|closed>` | Force eyes (pauses blinking). |
 //! | `eyes auto` | Resume blinking. |
 //! | `help` / `?` | Show the command list. |
-//! | `quit` / `exit` | Shut down. |
+//! | `quit` / `exit` | Shut the process down. |
 //!
 //! Commands are case-insensitive; blank lines are ignored.
 
 use crate::assets::AssetCatalog;
-use crate::protocol::{EyeState, MouthState};
+use crate::protocol::{EyeState, MouthState, Viseme};
 use crate::state::StateCommand;
 use std::io::BufRead;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tracing::info;
+
+/// Handles to the currently-running pipeline core, installed by the
+/// supervisor (`lib.rs`) after a successful build and cleared during teardown.
+/// All process-lifetime control frontends (stdin reader, HTTP server, OSC
+/// server) route through this, so they survive hot reloads and keep working
+/// even while no core is running (e.g. a config that fails to load).
+pub struct CoreControl {
+    /// Command channel of the live state task.
+    pub cmd_tx: tokio::sync::mpsc::UnboundedSender<StateCommand>,
+    /// The live core's asset catalog (for emotion-name warnings).
+    pub catalog: Arc<AssetCatalog>,
+}
+
+/// Shared, swappable slot holding the [`CoreControl`] of the running core
+/// (`None` while no core is running — failed build or between reloads).
+/// Readers clone the `Arc` out under a short lock; no lock is held across
+/// an await.
+#[derive(Default)]
+pub struct CoreHandles {
+    current: RwLock<Option<Arc<CoreControl>>>,
+}
+
+impl CoreHandles {
+    pub fn new() -> Arc<Self> {
+        Arc::new(CoreHandles {
+            current: RwLock::new(None),
+        })
+    }
+
+    /// Install the handles of a freshly built core (replacing any previous).
+    pub fn install(&self, ctl: CoreControl) {
+        *self.current.write().unwrap() = Some(Arc::new(ctl));
+    }
+
+    /// Remove the current core's handles (teardown / failed build).
+    pub fn clear(&self) {
+        *self.current.write().unwrap() = None;
+    }
+
+    /// Snapshot the current core's handles, if a core is running.
+    pub fn current(&self) -> Option<Arc<CoreControl>> {
+        self.current.read().unwrap().clone()
+    }
+}
 
 /// Outcome of parsing one input line.
 #[derive(Debug, PartialEq)]
@@ -89,6 +136,27 @@ fn parse(line: &str) -> Parsed {
                 )),
             }
         }
+        "viseme" => {
+            if arg.is_empty() {
+                return Parsed::Unknown(format!(
+                    "usage: viseme <{}|auto>",
+                    Viseme::ALL
+                        .iter()
+                        .map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                ));
+            }
+            if arg.eq_ignore_ascii_case("auto") {
+                return Parsed::Command(StateCommand::ClearMouthOverride);
+            }
+            match Viseme::from_str_ci(&arg) {
+                Some(v) => Parsed::Command(StateCommand::SetVisemeOverride(v)),
+                None => Parsed::Unknown(format!(
+                    "invalid viseme: {arg} (aa_ah|ee_ih|oh_ou|oo_w|mbp|fv|s_z|d_t_n|l_r|auto)"
+                )),
+            }
+        }
         "eyes" => {
             if arg.is_empty() {
                 return Parsed::Unknown(
@@ -137,13 +205,16 @@ pub(crate) fn emotion_warning(
 /// outright when the process exits (it is never joined), so shutdown stays
 /// clean.
 ///
-/// It runs until stdin closes (EOF) or a `quit`/`exit` command arrives (which
-/// sends [`StateCommand::Shutdown`]). If stdin is not interactive (e.g. the
-/// process is daemonised) the thread ends on the first EOF and the rest of the
-/// pipeline keeps running.
+/// The reader is **process-lifetime**: it is spawned once by the supervisor
+/// and routes each command into whatever pipeline core is currently running
+/// (via [`CoreHandles`]), so typed commands keep working across hot reloads —
+/// including while no core is running (a config that failed to load), when
+/// `reload` is exactly how you recover. It runs until stdin closes (EOF) or a
+/// `quit`/`exit` command arrives (which fires the process shutdown signal).
 pub fn spawn_stdin(
-    cmd_tx: tokio::sync::mpsc::UnboundedSender<StateCommand>,
-    catalog: Arc<AssetCatalog>,
+    cores: Arc<CoreHandles>,
+    reload: std::sync::Arc<tokio::sync::Notify>,
+    shutdown: tokio::sync::watch::Sender<bool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("control".into())
@@ -164,19 +235,39 @@ pub fn spawn_stdin(
                         info!("stdin closed; control interface idle");
                         return;
                     }
+                    Ok(_) if line.trim().eq_ignore_ascii_case("reload") => {
+                        info!(
+                            "reload requested via stdin; rebuilding pipeline"
+                        );
+                        reload.notify_one();
+                    }
                     Ok(_) => match parse(line.trim()) {
                         Parsed::Ignore => {}
                         Parsed::Help => print!("{HELP_TEXT}"),
                         Parsed::Quit => {
-                            let _ = cmd_tx.send(StateCommand::Shutdown);
+                            let _ = shutdown.send(true);
                             return;
                         }
                         Parsed::Unknown(msg) => eprintln!("? {msg}"),
                         Parsed::Command(cmd) => {
-                            if let Some(w) = emotion_warning(&cmd, &catalog) {
+                            let Some(core) = cores.current() else {
+                                eprintln!(
+                                    "? pipeline is not running (config \
+                                     failed to load); command ignored — \
+                                     fix config.toml, then `reload`"
+                                );
+                                continue;
+                            };
+                            if let Some(w) =
+                                emotion_warning(&cmd, &core.catalog)
+                            {
                                 eprintln!("{w}");
                             }
-                            let _ = cmd_tx.send(cmd);
+                            if core.cmd_tx.send(cmd).is_err() {
+                                eprintln!(
+                                    "? pipeline is restarting; command dropped"
+                                );
+                            }
                         }
                     },
                     Err(e) => {
@@ -197,6 +288,9 @@ Rusty-Tuber commands (case-insensitive):
   default <name>          change the resting emotion
   mouth <closed|partial|medium|open>  force a mouth level (ignores mic)
   mouth auto              resume mic-driven mouth
+  viseme <name>           force a viseme shape (viseme mode; aa_ah|ee_ih|oh_ou|oo_w|mbp|fv|s_z|d_t_n|l_r)
+  viseme auto             resume the viseme classifier
+  reload                  re-read config.toml and rebuild (character, model, settings)
   eyes <open|closed>      force eyes (pauses blinking)
   eyes auto               resume blinking
   help | ?                show this message
@@ -251,6 +345,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_viseme_variants() {
+        assert_eq!(
+            parse("viseme s_z"),
+            Parsed::Command(StateCommand::SetVisemeOverride(Viseme::Sz))
+        );
+        assert_eq!(
+            parse("VISEME L-R"),
+            Parsed::Command(StateCommand::SetVisemeOverride(Viseme::LR))
+        );
+        assert_eq!(
+            parse("viseme auto"),
+            Parsed::Command(StateCommand::ClearMouthOverride)
+        );
+    }
+
+    #[test]
     fn parses_eyes_variants() {
         assert_eq!(
             parse("eyes closed"),
@@ -279,5 +389,32 @@ mod tests {
         assert!(matches!(parse("mouth"), Parsed::Unknown(_)));
         assert!(matches!(parse("mouth grin"), Parsed::Unknown(_)));
         assert!(matches!(parse("eyes sideways"), Parsed::Unknown(_)));
+    }
+
+    #[test]
+    fn core_handles_install_and_clear() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        std::fs::create_dir_all(root.join("base")).unwrap();
+        std::fs::create_dir_all(root.join("mouths")).unwrap();
+        std::fs::write(root.join("base/body.png"), b"png").unwrap();
+        std::fs::write(root.join("mouths/closed.png"), b"png").unwrap();
+        std::fs::write(root.join("mouths/open.png"), b"png").unwrap();
+        let catalog = Arc::new(AssetCatalog::load(&root).unwrap());
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handles = CoreHandles::new();
+        assert!(handles.current().is_none());
+        handles.install(CoreControl {
+            cmd_tx: tx,
+            catalog,
+        });
+        let core = handles.current().expect("installed");
+        core.cmd_tx.send(StateCommand::ClearOverride).unwrap();
+        assert!(rx.try_recv().is_ok());
+        handles.clear();
+        assert!(handles.current().is_none());
+        // The cloned handle still works (frontends may hold a snapshot).
+        assert!(core.cmd_tx.send(StateCommand::ClearOverride).is_ok());
     }
 }

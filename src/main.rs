@@ -42,6 +42,6 @@ async fn main() -> Result<()> {
             audio::run_list_devices()?;
             Ok(())
         }
-        Command::Run => rusty_tuber::run(cfg).await,
+        Command::Run => rusty_tuber::run_with_path(cfg, cli.config).await,
     }
 }

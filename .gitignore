@@ -10,3 +10,15 @@
 *.swp
 *~
 .DS_Store
+
+# Python training cruft
+__pycache__/
+training/data/
+venv/
+.venv/
+
+# Trained model weights are per-user, not shipped (train via training/ or
+# generate a placeholder with scripts/gen_placeholder_viseme.py).
+*.onnx
+# ...except the tiny deterministic fixture used by the ONNX contract test.
+!tests/fixtures/*.onnx

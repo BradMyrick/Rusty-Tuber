@@ -3,7 +3,7 @@
 //! The raw structs mirror the TOML schema; [`AppConfig::validate`] enforces
 //! invariants (threshold ordering, non-empty default emotion, sensible bounds).
 
-use crate::protocol::{MouthConfig, MouthState};
+use crate::protocol::{MouthConfig, MouthMode, MouthState};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -15,6 +15,16 @@ pub struct AppConfig {
     pub audio: AudioSettings,
     pub thresholds: ThresholdSettings,
     pub engine: EngineSettings,
+    /// Mouth driver selection: RMS→levels or sound-recognition→visemes.
+    #[serde(default)]
+    pub mouth: MouthSettings,
+    /// Sound-recognition (viseme) classifier tuning. Only used when
+    /// `[mouth].mode = "visemes"`.
+    #[serde(default)]
+    pub viseme: VisemeSettings,
+    /// HTTP control server + hot-reload tuning (see [`ControlSettings`]).
+    #[serde(default)]
+    pub control: ControlSettings,
     /// Emotion name -> auto-revert duration (seconds). Emotions absent from
     /// this map stick until manually cleared.
     #[serde(default)]
@@ -62,6 +72,18 @@ pub enum WebcamFormat {
     #[default]
     Yuyv,
     Bgr4,
+}
+
+impl WebcamFormat {
+    /// Inverse of the V4L2 fourcc mapping (for logging negotiated formats).
+    #[cfg(target_os = "linux")]
+    pub fn from_u32(fourcc: u32) -> Option<Self> {
+        match fourcc {
+            x if x == u32::from_le_bytes(*b"YUYV") => Some(WebcamFormat::Yuyv),
+            x if x == u32::from_le_bytes(*b"BGR4") => Some(WebcamFormat::Bgr4),
+            _ => None,
+        }
+    }
 }
 
 /// Audio capture latency preset. `low` uses small buffers (~256 frames, ~6 ms
@@ -162,6 +184,198 @@ impl ThresholdSettings {
         cfg.validate()
             .map_err(|e| anyhow::anyhow!("[thresholds] {e}"))?;
         Ok(cfg)
+    }
+}
+
+/// Mouth driver selection. `Levels` (default) is the original behaviour — the
+/// smoothed RMS volume maps onto the four mouth aperture levels. `Visemes` runs
+/// the sound-recognition classifier (`[viseme]`) and picks one of the nine
+/// viseme mouth shapes from `visemes/*.png` instead.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MouthSettings {
+    #[serde(default)]
+    pub mode: MouthMode,
+}
+
+impl Default for MouthSettings {
+    fn default() -> Self {
+        Self {
+            mode: MouthMode::Levels,
+        }
+    }
+}
+
+/// HTTP control plane + hot reload. The tiny HTTP server exposes avatar state
+/// and trigger endpoints for companion tools (e.g. a stream-deck page), and a
+/// `/reload` action that re-reads `config.toml` and rebuilds the whole
+/// pipeline (character, model, settings) without restarting the process.
+/// `watch_config` additionally reloads automatically whenever `config.toml`
+/// changes on disk.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ControlSettings {
+    /// Enable the HTTP control server.
+    #[serde(default = "default_control_enabled")]
+    pub enabled: bool,
+    /// `host:port` to bind the HTTP control server on.
+    #[serde(default = "default_control_http_addr")]
+    pub http_addr: String,
+    /// Hot-reload `config.toml` when its mtime changes.
+    #[serde(default = "default_true")]
+    pub watch_config: bool,
+}
+
+fn default_control_enabled() -> bool {
+    true
+}
+fn default_control_http_addr() -> String {
+    // Loopback by default (same posture as OSC): the control plane carries no
+    // authentication, so it must not be reachable from the LAN unless the
+    // operator explicitly opts in with "0.0.0.0:9090" — and understands that
+    // anything on the LAN (including websites via no-cors POSTs) can then
+    // drive the avatar, rewrite config.toml, and shut the process down.
+    "127.0.0.1:9090".into()
+}
+
+impl Default for ControlSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_control_enabled(),
+            http_addr: default_control_http_addr(),
+            watch_config: true,
+        }
+    }
+}
+
+impl ControlSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.enabled
+            && self.http_addr.parse::<std::net::SocketAddr>().is_err()
+        {
+            return Err(format!(
+                "[control].http_addr must be host:port (got {})",
+                self.http_addr
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Sound-recognition (viseme) classifier tuning. Only used when
+/// `[mouth].mode = "visemes"`. `model` names an ONNX classifier; when empty or
+/// unreadable the energy fallback (amplitude → shape heuristic) is used so the
+/// avatar still reacts without a trained network.
+#[derive(Debug, Clone, Deserialize)]
+pub struct VisemeSettings {
+    /// Path to the ONNX viseme classifier. Empty disables NN inference and
+    /// falls back to the energy heuristic.
+    #[serde(default)]
+    pub model: String,
+    /// Number of mel filterbank bins per frame.
+    #[serde(default = "default_n_mels")]
+    pub n_mels: usize,
+    /// Analysis window length (ms).
+    #[serde(default = "default_window_ms")]
+    pub window_ms: f32,
+    /// Hop between successive frames (ms); also the classifier's cadence.
+    #[serde(default = "default_hop_ms")]
+    pub hop_ms: f32,
+    /// Mel frames fed to the model per inference (context window).
+    #[serde(default = "default_context_frames")]
+    pub context_frames: usize,
+    /// Output classes: 9 visemes, or 10 if the model also emits a rest class.
+    #[serde(default = "default_classes")]
+    pub classes: usize,
+    /// Classifier confidence below which the result is treated as rest.
+    #[serde(default = "default_min_confidence")]
+    pub min_confidence: f32,
+    /// Hysteresis: keep a classification at least this long before switching.
+    #[serde(default = "default_hold_ms")]
+    pub hold_ms: f32,
+    /// Short-time energy below which the mouth rests (silence gate).
+    #[serde(default = "default_silence_threshold")]
+    pub silence_threshold: f32,
+}
+
+fn default_n_mels() -> usize {
+    40
+}
+fn default_window_ms() -> f32 {
+    25.0
+}
+fn default_hop_ms() -> f32 {
+    10.0
+}
+fn default_context_frames() -> usize {
+    16
+}
+fn default_classes() -> usize {
+    10
+}
+fn default_min_confidence() -> f32 {
+    0.2
+}
+fn default_hold_ms() -> f32 {
+    60.0
+}
+fn default_silence_threshold() -> f32 {
+    0.005
+}
+
+impl Default for VisemeSettings {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            n_mels: default_n_mels(),
+            window_ms: default_window_ms(),
+            hop_ms: default_hop_ms(),
+            context_frames: default_context_frames(),
+            classes: default_classes(),
+            min_confidence: default_min_confidence(),
+            hold_ms: default_hold_ms(),
+            silence_threshold: default_silence_threshold(),
+        }
+    }
+}
+
+impl VisemeSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(9..=10).contains(&self.classes) {
+            return Err(format!(
+                "classes must be 9 or 10 (got {})",
+                self.classes
+            ));
+        }
+        if self.n_mels == 0 {
+            return Err("n_mels must be >= 1".into());
+        }
+        if !self.window_ms.is_finite() || self.window_ms <= 0.0 {
+            return Err("window_ms must be positive and finite".into());
+        }
+        if !self.hop_ms.is_finite()
+            || self.hop_ms <= 0.0
+            || self.hop_ms > self.window_ms
+        {
+            return Err(
+                "hop_ms must be positive, finite, and <= window_ms".into()
+            );
+        }
+        if self.context_frames == 0 {
+            return Err("context_frames must be >= 1".into());
+        }
+        if !self.min_confidence.is_finite()
+            || !(0.0..=1.0).contains(&self.min_confidence)
+        {
+            return Err("min_confidence must be in [0.0, 1.0]".into());
+        }
+        if !self.hold_ms.is_finite() || self.hold_ms < 0.0 {
+            return Err("hold_ms must be non-negative and finite".into());
+        }
+        if !self.silence_threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.silence_threshold)
+        {
+            return Err("silence_threshold must be in [0.0, 1.0]".into());
+        }
+        Ok(())
     }
 }
 
@@ -510,6 +724,10 @@ impl AppConfig {
 
     /// Enforce structural invariants. Does not check that the asset catalog
     /// exists on disk (that happens later, non-fatally).
+    ///
+    /// This is the **single gate**: everything a config could get wrong is
+    /// rejected here (at startup and on every hot reload), so no deferred
+    /// validation can fail later inside `run_core` and wedge the pipeline.
     pub fn validate(&self) -> Result<()> {
         let t = &self.thresholds;
         if !(t.partial < t.medium && t.medium < t.open) {
@@ -521,12 +739,17 @@ impl AppConfig {
             );
         }
         for v in [t.partial, t.medium, t.open] {
-            if !v.is_finite() || v < 0.0 {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
                 bail!(
-                    "[thresholds] values must be non-negative finite numbers"
+                    "[thresholds] values must be RMS levels in [0.0, 1.0] \
+                     (got {v})"
                 );
             }
         }
+        // Cross-check the derived mouth config (enabled-levels set etc.) — the
+        // same call `run_core` uses, so a config accepted here can never fail
+        // there.
+        self.thresholds.to_mouth_config()?;
 
         for ms in [self.audio.attack_ms, self.audio.release_ms] {
             if !ms.is_finite() || !(0.1..=2000.0).contains(&ms) {
@@ -570,6 +793,11 @@ impl AppConfig {
         if !(1..=120).contains(&self.webcam.fps) {
             bail!("[webcam].fps must be in [1, 120] (got {})", self.webcam.fps);
         }
+        // The chroma fill must parse wherever the webcam path eventually uses
+        // it — reject at the gate, not at webcam spawn.
+        self.webcam.background_rgb().map_err(|e| {
+            anyhow::anyhow!("[webcam].background: {}", format!("{e:#}").trim())
+        })?;
 
         for (name, secs) in &self.timers {
             if !secs.is_finite() || *secs <= 0.0 {
@@ -581,9 +809,10 @@ impl AppConfig {
         if b.min_interval <= 0.0 || !b.min_interval.is_finite() {
             bail!("[blink].min_interval must be positive and finite");
         }
-        if b.max_interval < b.min_interval {
+        if !b.max_interval.is_finite() || b.max_interval < b.min_interval {
             bail!(
-                "[blink].max_interval ({}) must be >= min_interval ({})",
+                "[blink].max_interval ({}) must be finite and >= \
+                 min_interval ({})",
                 b.max_interval,
                 b.min_interval
             );
@@ -641,6 +870,14 @@ impl AppConfig {
                 m.sway_period
             );
         }
+
+        self.viseme
+            .validate()
+            .map_err(|e| anyhow::anyhow!("[viseme] {e}"))?;
+
+        self.control
+            .validate()
+            .map_err(|e| anyhow::anyhow!("[control] {e}"))?;
 
         Ok(())
     }
@@ -832,6 +1069,39 @@ surprised = 2.5
     }
 
     #[test]
+    fn webcam_rejects_bad_chroma_color() {
+        let mk = |toml: &str| {
+            AppConfig::from_toml_str(&format!("{MINIMAL}\n{toml}"))
+        };
+        assert!(mk("[webcam]\nbackground = \"#ff\"\n").is_err());
+        assert!(mk("[webcam]\nbackground = \"notacolor\"\n").is_err());
+        assert!(mk("[webcam]\nbackground = \"00ff00\"\n").is_ok());
+        assert!(mk("[webcam]\nbackground = \"#00FF7F\"\n").is_ok());
+    }
+
+    #[test]
+    fn thresholds_are_rms_levels_in_unit_range() {
+        let mk = |toml: &str| {
+            AppConfig::from_toml_str(&format!("{MINIMAL}\n{toml}"))
+        };
+        // Out-of-range values are rejected at the config gate (not later,
+        // inside the pipeline).
+        assert!(mk("[thresholds]\nopen = 2.0\n").is_err());
+        assert!(mk("[thresholds]\npartial = -0.1\n").is_err());
+        assert!(mk("[thresholds]\nmedium = nan\n").is_err());
+    }
+
+    #[test]
+    fn blink_max_interval_must_be_finite() {
+        let mk = |toml: &str| {
+            AppConfig::from_toml_str(&format!("{MINIMAL}\n{toml}"))
+        };
+        assert!(mk("[blink]\nmax_interval = inf\n").is_err());
+        assert!(mk("[blink]\nmax_interval = -1\n").is_err());
+        assert!(mk("[blink]\nmin_interval = 2.0\nmax_interval = 2.0\n").is_ok());
+    }
+
+    #[test]
     fn webcam_defaults_steady_and_no_bg_image() {
         let cfg = AppConfig::from_toml_str(MINIMAL).unwrap();
         assert!(cfg.webcam.steady);
@@ -962,5 +1232,37 @@ surprised = 2.5
         assert!(
             mk("[motion]\nbob_amplitude = 8.0\nsway_period = 3.0\n").is_ok()
         );
+    }
+
+    #[test]
+    fn mouth_mode_defaults_to_levels() {
+        let cfg = AppConfig::from_toml_str(MINIMAL).unwrap();
+        assert_eq!(cfg.mouth.mode, MouthMode::Levels);
+        assert_eq!(cfg.viseme.n_mels, 40);
+        assert_eq!(cfg.viseme.classes, 10);
+        assert_eq!(cfg.viseme.model, "");
+    }
+
+    #[test]
+    fn mouth_mode_and_viseme_parse() {
+        let raw = format!(
+            "{MINIMAL}\n[mouth]\nmode = \"visemes\"\n[viseme]\nmodel = \"baldie.onnx\"\nclasses = 10\n"
+        );
+        let cfg = AppConfig::from_toml_str(&raw).unwrap();
+        assert_eq!(cfg.mouth.mode, MouthMode::Visemes);
+        assert_eq!(cfg.viseme.model, "baldie.onnx");
+        assert_eq!(cfg.viseme.classes, 10);
+    }
+
+    #[test]
+    fn viseme_rejects_bad_ranges() {
+        let mk = |toml: &str| {
+            AppConfig::from_toml_str(&format!("{MINIMAL}\n{toml}"))
+        };
+        assert!(mk("[viseme]\nclasses = 8\n").is_err());
+        assert!(mk("[viseme]\nn_mels = 0\n").is_err());
+        assert!(mk("[viseme]\nhop_ms = 30.0\nwindow_ms = 25.0\n").is_err());
+        assert!(mk("[viseme]\nmin_confidence = 2.0\n").is_err());
+        assert!(mk("[viseme]\nhold_ms = 100.0\n").is_ok());
     }
 }
