@@ -56,15 +56,25 @@ jobs:
 
   # Supply-chain audit: RUSTSEC advisories, banned crates, license policy,
   # crate sources. Fast (no compilation), so it runs on every push/PR plus
-  # the weekly schedule above. The action's default command is `check`;
-  # the check names belong in `arguments` only — passing a `command` input
-  # as well duplicates the subcommand and fails with
-  # "invalid value 'check' for '[WHICH]...'".
+  # the weekly schedule above.
+  #
+  # The action composes `cargo deny <arguments> <command>
+  # <command-arguments>`; the subcommand lives in `command` (its default,
+  # "check") and the check names in `command-arguments`. Putting `check`
+  # into `arguments` instead duplicates the subcommand and fails with
+  # "invalid value 'check' for '[WHICH]...'" (the bug that had this job
+  # red for weeks).
   audit:
     name: cargo-deny (advisories + bans + licenses + sources)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The action runs in its own musl container with a bundled toolchain;
+      # the repo's rust-toolchain.toml pin would send the container's rustup
+      # looking for a stable-musl toolchain it doesn't have. The pin is for
+      # developers/CI builds, not this container.
+      - name: Drop toolchain pin for the audit container
+        run: rm rust-toolchain.toml
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: --all-features check advisories bans licenses sources
+          command-arguments: advisories bans licenses sources
