@@ -1,0 +1,85 @@
+# Python-side checks for the viseme training pipeline.
+#
+# Runs only when the Python code actually changes (paths filter below), so
+# the everyday Rust CI stays fast and this job's torch download only pays
+# for itself when it can catch something.
+name: training
+
+on:
+  push:
+    paths:
+      - "training/**"
+      - "scripts/**"
+      - "ruff.toml"
+      - ".github/workflows/training.yml"
+  pull_request:
+    paths:
+      - "training/**"
+      - "scripts/**"
+      - "ruff.toml"
+      - ".github/workflows/training.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: "ruff + compile + train smoke"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-training-${{ runner.os }}-${{ hashFiles('training/requirements.txt') }}
+
+      # Explicit CPU-only torch (the requirements.txt entry is unpinned and
+      # would pull the multi-GB CUDA wheels on CI).
+      - name: "Install dependencies (CPU torch)"
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install onnxscript onnx onnxruntime soundfile ruff
+
+      - name: "Lint (ruff)"
+        run: ruff check training/ scripts/
+
+      - name: "Byte-compile everything"
+        run: python -m compileall -q training/ scripts/
+
+      # Proves the whole documented loop still runs: synthetic data ->
+      # dataset build (feature extraction + phoneme mapping) -> 1-epoch
+      # train -> ONNX export -> onnxruntime shape check. This is exactly
+      # what caught the manifest-path regression in dataset.py.
+      - name: "Smoke: synthetic data -> 1-epoch train -> ONNX"
+        run: |
+          python training/make_synthetic.py --out-dir data/synthetic --count 8
+          python training/train.py \
+            --manifest data/synthetic/manifest.jsonl \
+            --epochs 1 --classes 10 --out viseme_smoke.onnx
+          test -s viseme_smoke.onnx
+
+      # The placeholder generator's output must match the runtime contract
+      # consumed by src/viseme.rs (verified end-to-end in cargo test via
+      # tests/fixtures/viseme_fixture.onnx).
+      - name: "Placeholder generator matches the runtime contract"
+        run: |
+          python scripts/gen_placeholder_viseme.py \
+            --out fixture_check.onnx --frames 16 --mels 40 --classes 10
+          python - <<'EOF'
+          import onnx
+          m = onnx.load("fixture_check.onnx")
+          g = m.graph
+          ins = {i.name: [d.dim_value for d in i.type.tensor_type.shape.dim] for i in g.input}
+          outs = {o.name: [d.dim_value for d in o.type.tensor_type.shape.dim] for o in g.output}
+          assert ins == {"mel": [1, 16, 40]}, ins
+          assert outs == {"logits": [1, 10]}, outs
+          print("placeholder ONNX contract OK:", ins, "->", outs)
+          EOF

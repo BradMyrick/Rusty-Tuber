@@ -1,0 +1,14 @@
+# Weekly dependency updates (kept minimal on purpose):
+# - github-actions: keeps the workflow actions patched (they run with the
+#   repo token, so staying current is part of the security posture).
+# - cargo: version-bump PRs against the committed Cargo.lock.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
