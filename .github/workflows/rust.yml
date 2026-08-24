@@ -22,7 +22,7 @@ jobs:
     name: fmt + clippy + test (stable)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # cpal's ALSA backend needs libasound2-dev at build time (ubuntu-latest
       # ships only the runtime lib).
@@ -68,7 +68,7 @@ jobs:
     name: cargo-deny (advisories + bans + licenses + sources)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The action runs in its own musl container with a bundled toolchain;
       # the repo's rust-toolchain.toml pin would send the container's rustup
       # looking for a stable-musl toolchain it doesn't have. The pin is for
