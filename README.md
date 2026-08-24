@@ -440,9 +440,10 @@ dashboards). The default binds **loopback only**: the control plane carries
 no authentication, so binding `0.0.0.0` exposes avatar control, `config.toml`
 rewrites (`/character`), and `/shutdown` to everything on your LAN —
 including websites, via `no-cors` POSTs from any page you visit while on
-that network. Opt in knowingly. All responses carry permissive CORS headers
-(for same-machine browser tools), and every mutating endpoint logs an audit
-line with the peer address.
+that network. To drive the avatar from **another device**, bind a VPN
+interface address instead (see below). All responses carry permissive CORS
+headers (for same-machine browser tools), and every mutating endpoint logs
+an audit line with the peer address.
 
 | Endpoint | Body | Action |
 |---|---|---|
@@ -468,6 +469,36 @@ reloads — and even while a broken config leaves the pipeline down
 (state-changing endpoints answer 503 with a recovery hint until you fix the
 config and reload). Only the control planes' own bind addresses
 (`[control].http_addr`, `[osc]` addresses) are read at startup.
+
+### Remote companions (phone / VPN / Meshnet)
+
+To drive the avatar from another device — e.g. a phone running the
+stream-deck page over **NordVPN Meshnet** — bind the control plane to the
+VPN tunnel's interface address instead of loopback:
+
+```toml
+[control]
+http_addr = "100.126.44.66:9090"   # this machine's Meshnet IP
+```
+
+The phone then targets `http://100.126.44.66:9090`. Binding the tunnel
+address (rather than `0.0.0.0`) scopes the unauthenticated plane to the
+VPN's peers only — the LAN and the public internet can't connect — and the
+mesh link itself is encrypted end-to-end. The same trick works for OSC
+(`[osc].listen_addr = "100.x.y.z:9000"`).
+
+Two things to know:
+
+- **Startup order doesn't matter.** A VPN interface address doesn't exist
+  until the tunnel is up; if Rusty-Tuber boots first, the server retries
+  the bind in the background (500 ms → 5 s backoff) and starts serving the
+  moment the tunnel appears. Pipeline bring-up is never blocked by the
+  retry.
+- Find this machine's mesh IP with `nordvpn meshnet peer list` or
+  `ip -brief addr` (Meshnet uses the 100.64.0.0/10 range; the interface is
+  typically `nordlynx`). Mesh IPs are stable per device, so the config
+  won't churn. Audit-log lines will show the phone's mesh address as the
+  peer.
 
 ```bash
 curl http://localhost:9090/status
@@ -501,8 +532,9 @@ mode = "levels"            # or "visemes" (sound-recognition → nine shapes).
 [control]                  # HTTP control plane + hot reload (companion tools).
 enabled = true             # GET /status /characters; POST /viseme /mouth /eyes
 http_addr = "127.0.0.1:9090" # /emotion /reload /character /shutdown. Loopback by
-                           # default — the plane has no auth; "0.0.0.0:9090"
-                           # exposes it to the LAN (your call, know the risk).
+                           # default — no auth. For a remote companion, bind a
+                           # VPN interface address (e.g. a Meshnet IP) to scope
+                           # it to VPN peers; 0.0.0.0 exposes the whole LAN.
 watch_config = true        # Auto-reload when config.toml changes on disk.
 
 [viseme]                   # Sound-recognition classifier. Used when mode = "visemes".

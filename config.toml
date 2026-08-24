@@ -29,16 +29,20 @@ mode = "visemes"
 
 # HTTP control plane + hot reload. The HTTP server exposes avatar state and
 # trigger endpoints (GET /status, POST /viseme /mouth /eyes /emotion /reload
-# /character /shutdown) for companion tools such as the stream-deck page.
+# /character /shutdown) for companion tools such as the phone stream-deck.
 # watch_config reloads config.toml automatically when it changes on disk.
-# Loopback by default: the control plane has NO AUTHENTICATION — binding
-# 0.0.0.0 lets anything on your LAN (including websites, via no-cors POSTs)
-# drive the avatar, rewrite config.toml, and shut the process down. Only
-# bind 0.0.0.0 on a trusted network, and note the endpoints log an audit
-# trail with the peer address.
+#
+# Bound to the NordVPN Meshnet interface (nordlynx, 100.126.44.66): the
+# phone's stream deck reaches it over the encrypted mesh, while the LAN and
+# the public internet cannot connect at all. The control plane has no auth,
+# so interface-scoping beats 0.0.0.0 (which would expose it to the whole
+# LAN). A VPN interface address may not exist yet at boot; the server
+# retries the bind in the background until the tunnel comes up, so startup
+# order doesn't matter. Find this machine's mesh IP with
+# `nordvpn meshnet peer list` or `ip -brief addr` (100.64.0.0/10 range).
 [control]
 enabled = true
-http_addr = "127.0.0.1:9090"
+http_addr = "100.126.44.66:9090"
 watch_config = true
 
 # Sound-recognition (viseme) classifier. Only used when [mouth].mode = "visemes".

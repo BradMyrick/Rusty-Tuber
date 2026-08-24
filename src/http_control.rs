@@ -19,8 +19,14 @@
 //!   in `config.toml`, then reloads.
 //! - `POST /shutdown`   — graceful exit.
 //!
-//! All responses carry permissive CORS headers (this is a LAN control plane
-//! for an avatar, not an auth boundary); `OPTIONS` preflight returns 204.
+//! **Exposure model.** The plane carries no authentication, so the bind
+//! address *is* the access policy: loopback (the default) for same-machine
+//! tools; a VPN/Meshnet interface address for remote companions (reachable
+//! only by VPN peers); `0.0.0.0` exposes every device on the LAN — know what
+//! you're doing. Mutating endpoints log an audit line with the peer address.
+//! All responses carry permissive CORS headers (companion pages may live at
+//! any origin); `OPTIONS` preflight returns 204. Requests are bounded
+//! (header/body size, per-phase I/O timeouts, concurrent-connection cap).
 
 use crate::config::ControlSettings;
 use crate::control::CoreHandles;
@@ -110,6 +116,12 @@ struct Request {
 /// exactly when remote recovery matters. State-changing endpoints return 503
 /// while the pipeline is down. Bind settings (`http_addr`, `enabled`) are read
 /// once at startup; everything else hot-reloads.
+///
+/// Binding happens in a background task with retry: an interface-scoped
+/// address (e.g. a VPN/Meshnet tunnel IP) doesn't exist until the tunnel is
+/// up, and the port can be briefly held during a restart — a startup-order
+/// race must never permanently disable the control plane, and it must never
+/// block pipeline bring-up.
 pub async fn spawn_server(
     cores: Arc<CoreHandles>,
     reload: Arc<Notify>,
@@ -126,27 +138,29 @@ pub async fn spawn_server(
             return;
         }
     };
-    let listener = match TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            warn!(error = %e, addr = %addr, "control server disabled (bind failed)");
-            return;
-        }
-    };
-    if let Ok(a) = listener.local_addr() {
-        info!(addr = %a, "HTTP control server listening");
-    }
-    let characters_dir = characters_dir(&cfg_path);
+    let mut shutdown_rx = shutdown.subscribe();
     let ctx = HttpCtx {
         cores,
         reload,
         shutdown,
         status,
-        characters_dir,
+        characters_dir: characters_dir(&cfg_path),
         cfg_path,
         watch_state,
     };
     tokio::spawn(async move {
+        let listener = match bind_with_retry(
+            addr,
+            &mut shutdown_rx,
+            BIND_RETRY_MIN,
+            BIND_RETRY_MAX,
+        )
+        .await
+        {
+            Some(l) => l,
+            None => return, // process shutdown before the bind succeeded
+        };
+        info!(addr = %addr, "HTTP control server listening");
         let conn_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         loop {
             let Ok((mut socket, peer)) = listener.accept().await else {
@@ -166,6 +180,69 @@ pub async fn spawn_server(
             });
         }
     });
+}
+
+/// Bind-retry backoff for [`bind_with_retry`]: 500 ms doubling to a 5 s
+/// ceiling between attempts.
+const BIND_RETRY_MIN: Duration = Duration::from_millis(500);
+const BIND_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// Bind `addr`, retrying with exponential backoff (indefinitely — the address
+/// may belong to an interface that appears later, e.g. a VPN/Meshnet tunnel at
+/// boot, or the port may be held by a dying predecessor). Returns `None` only
+/// when `shutdown` is signalled first. Callers run this on a spawned task so
+/// the retries never block bring-up.
+async fn bind_with_retry(
+    addr: std::net::SocketAddr,
+    shutdown: &mut watch::Receiver<bool>,
+    min: Duration,
+    max: Duration,
+) -> Option<TcpListener> {
+    let mut delay = min;
+    let mut attempts: u32 = 0;
+    loop {
+        match TcpListener::bind(addr).await {
+            Ok(l) => {
+                if attempts > 0 {
+                    info!(
+                        %addr,
+                        attempts = attempts + 1,
+                        "control server bound after retrying"
+                    );
+                }
+                return Some(l);
+            }
+            Err(e) => {
+                if attempts == 0 {
+                    warn!(
+                        error = %e,
+                        %addr,
+                        "control server cannot bind yet — retrying in the \
+                         background (the interface may not be up yet, e.g. a \
+                         VPN/Meshnet tunnel, or another process holds the port)"
+                    );
+                } else if attempts.is_multiple_of(30) {
+                    // Keep a permanent failure visible (~ every 1–2 min at
+                    // the backoff ceiling) without spamming.
+                    debug!(
+                        %addr,
+                        attempts = attempts + 1,
+                        "control server bind still failing"
+                    );
+                }
+            }
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_ok() && *shutdown.borrow() {
+                    return None;
+                }
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+        attempts += 1;
+        delay = (delay * 2).min(max);
+    }
 }
 
 /// `assets/characters/` inferred from the config path's directory — the usual
@@ -818,5 +895,63 @@ mod tests {
             Some(6)
         );
         assert_eq!(find_subsequence(b"nope", b"\r\n\r\n"), None);
+    }
+
+    #[tokio::test]
+    async fn bind_with_retry_waits_for_the_port_and_recovers() {
+        // Hold an ephemeral port so the first binds fail, start the retrier
+        // (as a task, exactly like spawn_server does), then free the port and
+        // confirm it eventually binds.
+        let holder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = holder.local_addr().unwrap();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let retrier = tokio::spawn(async move {
+            bind_with_retry(
+                target,
+                &mut shutdown_rx,
+                Duration::from_millis(5),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+        // Still retrying while the port is held elsewhere.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !retrier.is_finished(),
+            "must keep retrying while the port is taken"
+        );
+        drop(holder);
+        let listener = tokio::time::timeout(Duration::from_secs(2), retrier)
+            .await
+            .expect("binds soon after the port frees")
+            .expect("task not cancelled")
+            .expect("listener returned");
+        assert_eq!(listener.local_addr().unwrap(), target);
+    }
+
+    #[tokio::test]
+    async fn bind_with_retry_stops_on_shutdown() {
+        // Port held for the whole test: the only way out is the shutdown
+        // signal, proving shutdown cancels the retry loop.
+        let holder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = holder.local_addr().unwrap();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let retrier = tokio::spawn(async move {
+            bind_with_retry(
+                target,
+                &mut shutdown_rx,
+                Duration::from_millis(5),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        shutdown_tx.send(true).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(2), retrier)
+            .await
+            .expect("returns promptly on shutdown")
+            .expect("task not cancelled");
+        assert!(out.is_none());
+        drop(holder);
     }
 }
